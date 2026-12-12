@@ -1,0 +1,18 @@
+Gotham Narrow Ultra
+File: GothamNarrow-Ultra.ttf
+
+NO REDISTRIBUTION GRANT WAS SUPPLIED WITH THIS FILE.
+
+Gotham and its Narrow optical sizes are commercial retail typefaces designed by
+Tobias Frere-Jones and published by Hoefler & Co. (https://www.typography.com/).
+The copy bundled here arrived with no accompanying licence text, and no free or
+open grant for Gotham is known to exist.
+
+This face is bundled at the explicit direction of the addon author, who is
+responsible for holding whatever licence its inclusion requires. It is NOT
+covered by this addon's MIT licence, which applies to the addon's own source
+code and not to third-party font binaries.
+
+Anyone redistributing, forking, or repackaging this addon should remove this
+file unless they independently hold a Hoefler & Co. licence permitting its
+distribution.

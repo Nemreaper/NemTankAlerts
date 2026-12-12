@@ -1,0 +1,35 @@
+PROTOTYPE v2.0; May 7, 2001
+Windows TrueType font, free for personal use
+Homepage: http://members.aol.com/disneyfonts/pt.html
+
+Please include this Prototype.txt file with any redistribution.
+
+INSTALLATION: To install any TrueType font, simply copy it to your Windows\Fonts folder.
+
+
+PROTOTYPE is an original font based on the signage typeface used at Walt Disney World's Epcot theme park. It can also be seen on the monorails and in Disneyland's Tomorrowland.
+
+v2.0 includes the full character set -- all capitals and lowercase, punctuation, numbers, symbols, and international characters. All of the "missing" characters have been redrawn to emulate the "Prototype" look as closely as possible. 
+
+Thanks to Fudgie (loranges.com) for all of his help with gathering photos and testing the prototype Prototype.
+
+Thanks also to Scott Terek for sending samples and photographing "the elusive Q"!
+
+
+Comments, questions, complaints, love notes - please send them to jcmagic@yahoo.com.
+
+-------------------------------------------------------------------------------
+ADDON BUNDLING NOTE
+
+NO REDISTRIBUTION GRANT WAS SUPPLIED WITH THIS FILE. The notice above grants
+personal use only; it does not permit redistribution inside a public addon.
+Prototype is additionally derived from the signage typeface used at Walt Disney
+World's Epcot, so third-party rights may attach beyond the author's own.
+
+This face is bundled at the explicit direction of the addon author, who is
+responsible for holding whatever licence its inclusion requires. It is NOT
+covered by this addon's MIT licence, which applies to the addon's own source
+code and not to third-party font binaries.
+
+Anyone redistributing, forking, or repackaging this addon should remove this
+file unless they independently hold the rights to distribute it.

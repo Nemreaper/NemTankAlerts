@@ -1,0 +1,638 @@
+-- Shared diagnostics collector for the Nem: Alerts suite.
+--
+-- Every Nem addon ships a byte-identical copy of this file; the first one loaded
+-- creates the singleton and the rest reuse it, so one window holds the whole
+-- session across all of them. Keep the copies in sync when editing.
+
+local DIAG_VERSION = 3   -- Version 3 adds source-owned alert snapshot providers
+
+local existing = _G.NemDiagnostics
+if existing and (existing.version or 0) >= DIAG_VERSION then return end
+
+local Diag = existing or {}
+_G.NemDiagnostics = Diag
+Diag.version = DIAG_VERSION
+
+local GetTime        = GetTime
+local string_format  = string.format
+local table_concat   = table.concat
+local table_sort     = table.sort
+local math_floor     = math.floor
+local math_max       = math.max
+
+local MAX_LINES  = 4000   -- Ring capacity; older lines roll off rather than grow forever.
+local MAX_CHUNK  = 18000  -- Characters per page, so the edit box stays responsive.
+
+-- ============================================================
+-- Buffer
+-- ============================================================
+Diag.buf       = Diag.buf or {}
+Diag.head      = Diag.head or 0
+Diag.count     = Diag.count or 0
+Diag.sources   = Diag.sources or {}
+Diag.alertSnapshotProviders = Diag.alertSnapshotProviders or {}
+Diag.active    = false
+Diag.verbose   = false
+Diag.autoStart = true
+Diag.t0        = 0
+Diag.dropped   = 0
+
+local function Push(cat, msg, src)
+    Diag.head = (Diag.head % MAX_LINES) + 1
+    if Diag.count < MAX_LINES then
+        Diag.count = Diag.count + 1
+    else
+        Diag.dropped = Diag.dropped + 1
+    end
+    Diag.buf[Diag.head] = { t = GetTime() - Diag.t0, cat = cat, msg = msg, src = src or "core" }
+end
+
+-- Oldest entry first, so iteration order matches reading order.
+local function Each(fn)
+    local n = Diag.count
+    if n == 0 then return end
+    local start = (Diag.count == MAX_LINES) and Diag.head or 0
+    for i = 1, n do
+        local idx = ((start + i - 1) % MAX_LINES) + 1
+        local e = Diag.buf[idx]
+        if e then fn(e) end
+    end
+end
+
+-- ============================================================
+-- Public API for addons
+-- ============================================================
+
+-- Declare an addon so the session header lists it. Returns a source-tagged logger.
+function Diag:RegisterSource(name, version, short)
+    self.sources[name] = version or "?"
+    return self:GetLogger(short or name)
+end
+
+-- Providers own addon-specific state discovery and emit rows in one shared shape:
+-- key shown active available known armed readyIn duration mode charges=current/max.
+function Diag:RegisterAlertSnapshotProvider(name, provider)
+    if type(name) ~= "string" or name == "" or type(provider) ~= "function" then return false end
+    self.alertSnapshotProviders[name] = provider
+    return true
+end
+
+-- Logger bound to one addon, so its lines can be filtered out of a busy session.
+function Diag:GetLogger(src)
+    src = tostring(src or "core")
+    self.loggers = self.loggers or {}
+    if self.loggers[src] then return self.loggers[src] end
+
+    local logger = {
+        src = src,
+        Log = function(_, cat, fmt, ...)
+            if not Diag.active then return end
+            local ok, msg = pcall(string_format, fmt, ...)
+            Push(cat or "log", ok and msg or tostring(fmt), src)
+        end,
+        Debug = function(_, cat, fmt, ...)
+            if not Diag.active or not Diag.verbose then return end
+            local ok, msg = pcall(string_format, fmt, ...)
+            Push(cat or "dbg", ok and msg or tostring(fmt), src)
+        end,
+        Mark = function(_, text) Diag:Mark(text, src) end,
+        Snapshot = function(_, label, tbl) Diag:Snapshot(label, tbl, src) end,
+        -- Lets a hot call site skip building its arguments at all when no session is running.
+        IsActive = function() return Diag.active end,
+    }
+    self.loggers[src] = logger
+    return logger
+end
+
+function Diag:IsActive() return self.active end
+
+-- Always-captured line.
+function Diag:Log(cat, fmt, ...)
+    if not self.active then return end
+    local ok, msg = pcall(string_format, fmt, ...)
+    Push(cat or "log", ok and msg or tostring(fmt))
+end
+
+-- Captured only under /nemdiag verbose, for high-volume detail.
+function Diag:Debug(cat, fmt, ...)
+    if not self.active or not self.verbose then return end
+    local ok, msg = pcall(string_format, fmt, ...)
+    Push(cat or "dbg", ok and msg or tostring(fmt))
+end
+
+-- Operator-placed marker; this is what makes a log readable without context.
+function Diag:Mark(text, src)
+    if not self.active then self:Start("mark") end
+    Push("MARK", "<<< " .. tostring(text) .. " >>>", src)
+end
+
+-- Dump a flat table as sorted key=value pairs under one label.
+function Diag:Snapshot(label, tbl, src)
+    if not self.active then return end
+    if type(tbl) ~= "table" then Push("snap", label .. ": <not a table>", src) return end
+    local keys = {}
+    for k in pairs(tbl) do keys[#keys + 1] = tostring(k) end
+    table_sort(keys)
+    local parts = {}
+    for _, k in ipairs(keys) do
+        local v = tbl[k]
+        if type(v) ~= "table" and type(v) ~= "function" then
+            parts[#parts + 1] = k .. "=" .. tostring(v)
+        end
+    end
+    Push("snap", label .. ": " .. table_concat(parts, " "), src)
+end
+
+-- ============================================================
+-- Session header
+-- ============================================================
+-- 12.1 can answer these reads with a protected value, and a header line must never throw or print one.
+local function ReadPlain(fn, ...)
+    if type(fn) ~= "function" then return nil end
+    local ok, a, b = pcall(fn, ...)
+    if not ok then return nil end
+    if type(issecretvalue) == "function" and (issecretvalue(a) or issecretvalue(b)) then return nil end
+    return a, b
+end
+
+-- The 12.x namespace is preferred member by member; the globals survive only as a fallback.
+local function SpecFn(member, legacy)
+    if type(C_SpecializationInfo) == "table" then
+        local ok, fn = pcall(function() return C_SpecializationInfo[member] end)
+        if ok and type(fn) == "function" then return fn end
+    end
+    if type(legacy) == "function" then return legacy end
+    return nil
+end
+
+local function HeaderLines(reason)
+    local out = {}
+    local function add(s) out[#out + 1] = s end
+
+    local ver, build, _, iface = GetBuildInfo()
+    add(string_format("=== Nem Diagnostics v%d === session start (%s)", DIAG_VERSION, reason or "manual"))
+    add("When:   " .. date("%Y-%m-%d %H:%M:%S"))
+    add(string_format("Client: %s build %s interface %s", tostring(ver), tostring(build), tostring(iface)))
+
+    local name  = UnitName("player") or "?"
+    local realm = GetRealmName and GetRealmName() or "?"
+    local class = select(1, UnitClass("player")) or "?"
+    local lvl   = UnitLevel and UnitLevel("player") or 0
+    add(string_format("Char:   %s-%s  level %s  %s", name, realm, tostring(lvl), class))
+
+    local specLine = "Spec:   <none>"
+    local idx = ReadPlain(SpecFn("GetSpecialization", GetSpecialization))
+    if idx ~= nil then
+        local specID, specName = ReadPlain(SpecFn("GetSpecializationInfo", GetSpecializationInfo), idx)
+        if specID ~= nil or specName ~= nil then
+            specLine = string_format("Spec:   %s (%s)", tostring(specName), tostring(specID))
+        end
+    end
+    -- GetSubTreeInfo takes (configID, subTreeID); a header line must never throw,
+    -- so every talent-API touch here is pcall'd and falls back to the raw ID.
+    if C_ClassTalents and C_ClassTalents.GetActiveHeroTalentSpec then
+        local ok, heroID = pcall(C_ClassTalents.GetActiveHeroTalentSpec)
+        if ok and heroID then
+            local heroName = heroID
+            if C_Traits and C_Traits.GetSubTreeInfo and C_ClassTalents.GetActiveConfigID then
+                local cfgOk, configID = pcall(C_ClassTalents.GetActiveConfigID)
+                if cfgOk and configID then
+                    local infoOk, info = pcall(C_Traits.GetSubTreeInfo, configID, heroID)
+                    if infoOk and type(info) == "table" and info.name then
+                        heroName = info.name
+                    end
+                end
+            end
+            specLine = specLine .. "  hero=" .. tostring(heroName)
+        end
+    end
+    add(specLine)
+
+    local group = "solo"
+    if IsInRaid() then group = string_format("raid %d", GetNumGroupMembers())
+    elseif IsInGroup() then group = string_format("party %d", GetNumGroupMembers()) end
+    add(string_format("Group:  %s   combat=%s", group, tostring(UnitAffectingCombat("player") and true or false)))
+
+    local names = {}
+    for n in pairs(Diag.sources) do names[#names + 1] = n end
+    table_sort(names)
+    local parts = {}
+    for _, n in ipairs(names) do parts[#parts + 1] = n .. " " .. tostring(Diag.sources[n]) end
+    add("Addons: " .. (#parts > 0 and table_concat(parts, ", ") or "<none registered>"))
+    add(string_format("Mode:   verbose=%s auto-start=%s", tostring(Diag.verbose), tostring(Diag.autoStart)))
+    add("--------------------------------------------------------------")
+    return out
+end
+
+-- ============================================================
+-- Session control
+-- ============================================================
+function Diag:Start(reason)
+    self.active = true
+    self.t0     = GetTime()
+    self.head, self.count, self.dropped = 0, 0, 0
+    for _, line in ipairs(HeaderLines(reason)) do Push("hdr", line) end
+end
+
+function Diag:Stop()
+    if not self.active then return end
+    Push("hdr", "--------------------------------------------------------------")
+    Push("hdr", string_format("=== session end after %.1fs, %d lines ===", GetTime() - self.t0, self.count))
+    self.active = false
+end
+
+-- Toggles the session, not the window; ToggleWindow() is the one that shows and hides.
+function Diag:Toggle()
+    if self.active then self:Stop() else self:Start("manual") end
+    return self.active
+end
+
+function Diag:Clear()
+    self.head, self.count, self.dropped = 0, 0, 0
+    self.buf = {}
+    -- Clearing must also drop the carried-over session, or the window still shows it.
+    self.previous, self.previousSavedAt = nil, nil
+    if type(NemDiagnosticsDB) == "table" then NemDiagnosticsDB.previous = nil end
+end
+
+-- ============================================================
+-- Rendering
+-- ============================================================
+local function FormatEntry(e)
+    if e.cat == "hdr" then return e.msg end
+    return string_format("[%7.2f] %-4s %-4s %s", e.t, e.src, e.cat, e.msg)
+end
+
+-- Exposed rather than local so the log can be asserted on without building the UI.
+function Diag:RenderPages()
+    local lines, hidden = {}, 0
+    local only = Diag.filter
+
+    -- A reload wipes the live buffer, so last session is carried in ahead of it.
+    local prev = self.previous
+    if prev and #prev > 0 and not self.hidePrevious then
+        lines[#lines + 1] = string_format("########## PREVIOUS SESSION (saved %s) ##########",
+            tostring(self.previousSavedAt or "?"))
+        for _, line in ipairs(prev) do lines[#lines + 1] = line end
+        lines[#lines + 1] = "########## END PREVIOUS SESSION -- /nemdiag prev to hide ##########"
+        lines[#lines + 1] = ""
+    end
+
+    Each(function(e)
+        if e.cat == "hdr" then
+            lines[#lines + 1] = e.msg
+        elseif only and e.src ~= only and e.cat ~= "MARK" then
+            hidden = hidden + 1
+        else
+            lines[#lines + 1] = FormatEntry(e)
+        end
+    end)
+    if only then
+        table.insert(lines, 1, string_format("(filtered to '%s'; %d lines from other sources hidden)", only, hidden))
+    end
+    if Diag.dropped > 0 then
+        table.insert(lines, 1, string_format("(%d earlier lines rolled off the buffer)", Diag.dropped))
+    end
+    if #lines == 0 then lines[1] = "(no diagnostics collected yet -- /nemdiag start to begin)" end
+
+    local pages, cur, len = {}, {}, 0
+    for _, line in ipairs(lines) do
+        local l = #line + 1
+        if len + l > MAX_CHUNK and #cur > 0 then
+            pages[#pages + 1] = table_concat(cur, "\n")
+            cur, len = {}, 0
+        end
+        cur[#cur + 1] = line
+        len = len + l
+    end
+    if #cur > 0 then pages[#pages + 1] = table_concat(cur, "\n") end
+    return pages
+end
+
+-- ============================================================
+-- Persistence
+-- ============================================================
+-- Kept as rendered strings: the point is pasting a session out, not resuming it.
+local MAX_PERSIST = 2500
+
+local function CleanPersistedLine(value)
+    if type(value) ~= "string" or value:find("%z") then return nil end
+    if #value <= MAX_CHUNK then return value end
+    return value:sub(1, MAX_CHUNK - 16) .. " ...<truncated>"
+end
+
+function Diag:SaveStore()
+    if type(NemDiagnosticsDB) ~= "table" then NemDiagnosticsDB = {} end
+    local lines = {}
+    Each(function(e) lines[#lines + 1] = FormatEntry(e) end)
+
+    if #lines > MAX_PERSIST then
+        local retained = MAX_PERSIST - 1
+        local trimmed = { string_format("(%d older lines dropped when saving)", #lines - retained) }
+        for i = #lines - retained + 1, #lines do trimmed[#trimmed + 1] = lines[i] end
+        lines = trimmed
+    end
+
+    for index, line in ipairs(lines) do lines[index] = CleanPersistedLine(line) or "<invalid line dropped>" end
+
+    if #lines > 0 then
+        NemDiagnosticsDB.previous = lines
+        NemDiagnosticsDB.savedAt  = date("%Y-%m-%d %H:%M:%S")
+    end
+    NemDiagnosticsDB.settings  = { verbose = self.verbose, autoStart = self.autoStart }
+end
+
+function Diag:LoadStore()
+    if type(self.verbose) ~= "boolean" then self.verbose = false end
+    if type(self.autoStart) ~= "boolean" then self.autoStart = true end
+    self.previous, self.previousSavedAt = nil, nil
+    if type(NemDiagnosticsDB) ~= "table" then return false end
+
+    local previous = NemDiagnosticsDB.previous
+    local cleaned = {}
+    if type(previous) == "table" then
+        for index = 1, MAX_PERSIST do
+            local value = previous[index]
+            if value == nil then break end
+            local line = CleanPersistedLine(value)
+            if line then cleaned[#cleaned + 1] = line end
+        end
+    end
+    if #cleaned > 0 then
+        self.previous = cleaned
+        local savedAt = NemDiagnosticsDB.savedAt
+        if type(savedAt) == "string" and #savedAt <= 64 and not savedAt:find("%z") then
+            self.previousSavedAt = savedAt
+        end
+    end
+
+    local s = NemDiagnosticsDB.settings
+    if type(s) == "table" then
+        if type(s.verbose) == "boolean" then self.verbose = s.verbose end
+        if type(s.autoStart) == "boolean" then self.autoStart = s.autoStart end
+    end
+
+    NemDiagnosticsDB.previous = self.previous
+    NemDiagnosticsDB.savedAt = self.previous and self.previousSavedAt or nil
+    NemDiagnosticsDB.settings = { verbose = self.verbose, autoStart = self.autoStart }
+    return true
+end
+
+if existing and Diag.storeLoaded then Diag:LoadStore() end
+
+-- ============================================================
+-- Window
+-- ============================================================
+local win
+
+local function BuildWindow()
+    local f = CreateFrame("Frame", "NemDiagnosticsFrame", UIParent, "BackdropTemplate")
+    f:SetSize(760, 500)
+    f:SetPoint("CENTER")
+    f:SetFrameStrata("DIALOG")
+    f:SetMovable(true); f:SetResizable(true); f:EnableMouse(true)
+    f:SetClampedToScreen(true)
+    if f.SetResizeBounds then f:SetResizeBounds(460, 260) end
+    f:SetBackdrop({
+        bgFile   = "Interface\\DialogFrame\\UI-DialogBox-Background",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+        tile = true, tileSize = 32, edgeSize = 32,
+        insets = { left = 11, right = 12, top = 12, bottom = 11 },
+    })
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    tinsert(UISpecialFrames, "NemDiagnosticsFrame")
+
+    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    title:SetPoint("TOP", f, "TOP", 0, -16)
+    title:SetText("Nem Diagnostics")
+
+    local status = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    status:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -42)
+    f.status = status
+
+    local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+    close:SetPoint("TOPRIGHT", f, "TOPRIGHT", -6, -6)
+
+    local sf = CreateFrame("ScrollFrame", nil, f, "InputScrollFrameTemplate")
+    sf:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -60)
+    sf:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -32, 46)
+    if sf.CharCount then sf.CharCount:Hide() end
+    local box = sf.EditBox
+    box:SetMaxLetters(0)
+    box:SetFontObject("ChatFontSmall")
+    box:SetAutoFocus(false)
+    box:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    f.box, f.scroll = box, sf
+
+    local function MakeButton(text, width, point, rel, relPoint, x, y, onClick)
+        local b = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+        b:SetSize(width, 22)
+        b:SetPoint(point, rel, relPoint, x, y)
+        b:SetText(text)
+        b:SetScript("OnClick", onClick)
+        return b
+    end
+
+    f.prevBtn = MakeButton("<", 30, "BOTTOMLEFT", f, "BOTTOMLEFT", 18, 16, function()
+        Diag:ShowPage(f.page - 1)
+    end)
+    f.nextBtn = MakeButton(">", 30, "LEFT", f.prevBtn, "RIGHT", 4, 0, function()
+        Diag:ShowPage(f.page + 1)
+    end)
+    MakeButton("Select All", 90, "LEFT", f.nextBtn, "RIGHT", 8, 0, function()
+        f.box:SetFocus(); f.box:HighlightText()
+    end)
+    MakeButton("Clear", 70, "BOTTOMRIGHT", f, "BOTTOMRIGHT", -32, 16, function()
+        Diag:Clear(); Diag:Refresh()
+    end)
+
+    -- Resize grip, so a long log can be read without paging as much.
+    local grip = CreateFrame("Button", nil, f)
+    grip:SetSize(16, 16)
+    grip:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -6, 6)
+    grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+    grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+    grip:SetScript("OnMouseDown", function() f:StartSizing("BOTTOMRIGHT") end)
+    grip:SetScript("OnMouseUp", function() f:StopMovingOrSizing() end)
+
+    f.page = 1
+    return f
+end
+
+function Diag:ShowPage(index)
+    if not win then return end
+    local pages = win.pages or {}
+    local n = math_max(#pages, 1)
+    index = math_max(1, math_floor(index or 1))
+    if index > n then index = n end
+    win.page = index
+    win.box:SetText(pages[index] or "")
+    win.box:SetCursorPosition(0)
+    win.status:SetText(string_format("page %d/%d   %d lines   active=%s   verbose=%s",
+        index, n, self.count, tostring(self.active), tostring(self.verbose)))
+    win.prevBtn:SetEnabled(index > 1)
+    win.nextBtn:SetEnabled(index < n)
+end
+
+function Diag:Refresh()
+    if not win then return end
+    win.pages = self:RenderPages()
+    self:ShowPage(win.page or 1)
+end
+
+function Diag:Show()
+    if not win then win = BuildWindow() end
+    win:Show()
+    self:Refresh()
+end
+
+-- Shows and hides the window only; Toggle() is the one that starts and stops a session.
+function Diag:ToggleWindow()
+    if win and win:IsShown() then win:Hide() else self:Show() end
+end
+
+-- ============================================================
+-- Automatic capture
+-- ============================================================
+local driver = CreateFrame("Frame")
+for _, ev in ipairs({
+    "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED", "PLAYER_DEAD",
+    "PLAYER_ALIVE", "PLAYER_UNGHOST", "PLAYER_SPECIALIZATION_CHANGED",
+    "ADDON_LOADED", "PLAYER_LOGOUT",
+}) do
+    driver:RegisterEvent(ev)
+end
+
+driver:SetScript("OnEvent", function(_, event)
+    -- Saved variables appear per addon, so keep trying until one supplies the store.
+    if event == "ADDON_LOADED" then
+        if not Diag.storeLoaded then Diag.storeLoaded = Diag:LoadStore() end
+        return
+    end
+    if event == "PLAYER_LOGOUT" then
+        Diag:SaveStore()
+        return
+    end
+    if event == "PLAYER_REGEN_DISABLED" then
+        if Diag.autoStart and not Diag.active then Diag:Start("combat") end
+        Diag:Log("evt", "COMBAT START")
+        return
+    end
+    if event == "PLAYER_REGEN_ENABLED" then
+        Diag:Log("evt", "COMBAT END")
+        return
+    end
+    Diag:Log("evt", event)
+end)
+
+-- ============================================================
+-- Alert snapshot
+-- ============================================================
+-- Tracker state alone cannot show whether a ready alert reached the screen.
+function Diag:AlertSnapshot(label)
+    if not self.active then self:Start("snapshot") end
+    if label and label ~= "" then self:Mark(label) end
+
+    local providerNames = {}
+    for name, provider in pairs(self.alertSnapshotProviders) do
+        if type(provider) == "function" then providerNames[#providerNames + 1] = name end
+    end
+    table_sort(providerNames)
+    self:Log("snap", "combat=%s group=%s providers=%d",
+        tostring(UnitAffectingCombat("player") and true or false),
+        tostring(IsInGroup() and true or false), #providerNames)
+    for _, name in ipairs(providerNames) do
+        self:Log("snap", "source=%s", name)
+        local ok, err = pcall(self.alertSnapshotProviders[name], self)
+        if not ok then self:Log("error", "snapshot provider %s failed: %s", name, tostring(err)) end
+    end
+end
+
+-- ============================================================
+-- Slash commands
+-- ============================================================
+if not Diag.slashRegistered then
+    Diag.slashRegistered = true
+    Diag.slashVersion = DIAG_VERSION
+
+    local function Msg(text)
+        DEFAULT_CHAT_FRAME:AddMessage("|cff66ccffNem Diagnostics|r: " .. text)
+    end
+
+    SLASH_NEMDIAG1 = "/nemdiag"
+    SLASH_NEMDIAG2 = "/nem"
+    SlashCmdList.NEMDIAG = function(input)
+        input = (input or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        local cmd, rest = input:match("^(%S*)%s*(.-)$")
+        cmd = (cmd or ""):lower()
+
+        if cmd == "" or cmd == "show" then
+            Diag:Show()
+        elseif cmd == "toggle" then
+            Msg(Diag:Toggle() and "collecting." or "stopped.")
+        elseif cmd == "start" then
+            Diag:Start("manual"); Msg("collecting.")
+        elseif cmd == "stop" then
+            Diag:Stop(); Msg("stopped. /nemdiag to read it.")
+        elseif cmd == "mark" then
+            Diag:Mark(rest ~= "" and rest or "mark")
+            Msg("marked.")
+        elseif cmd == "clear" then
+            Diag:Clear(); Diag:Refresh(); Msg("cleared.")
+        elseif cmd == "verbose" then
+            Diag.verbose = not Diag.verbose; Msg("verbose = " .. tostring(Diag.verbose))
+        elseif cmd == "auto" then
+            Diag.autoStart = not Diag.autoStart; Msg("auto-start on combat = " .. tostring(Diag.autoStart))
+        elseif cmd == "only" then
+            Diag.filter = (rest ~= "" and rest:lower()) or nil
+            Diag:Refresh()
+            Msg(Diag.filter and ("showing only '" .. Diag.filter .. "'") or "showing all sources.")
+        elseif cmd == "all" then
+            Diag.filter = nil; Diag:Refresh(); Msg("showing all sources.")
+        elseif cmd == "prev" then
+            Diag.hidePrevious = not Diag.hidePrevious
+            Diag:Refresh()
+            Msg("previous session " .. (Diag.hidePrevious and "hidden." or "shown."))
+        elseif cmd == "sources" then
+            local names = {}
+            for n, v in pairs(Diag.sources) do names[#names + 1] = n .. " " .. tostring(v) end
+            table_sort(names)
+            Msg(#names > 0 and table_concat(names, ", ") or "no addons registered.")
+        else
+            Msg("commands: /nemdiag, toggle, start, stop, mark <text>, clear, verbose, auto, only <src>, all, prev, sources")
+            Msg("aliases: /nems (start), /neme (end), /nemm <label> (mark), /nemc (clear), /nemd <label> (snapshot), /nemo (open)")
+        end
+    end
+
+    local function Trim(text)
+        return ((text or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+    end
+
+    -- Standalone registrations; namespaced keys avoid clobbering another addon.
+    SLASH_NEMDIAGSTART1 = "/nems"
+    SlashCmdList.NEMDIAGSTART = function() Diag:Start("manual"); Msg("collecting.") end
+
+    SLASH_NEMDIAGEND1 = "/neme"
+    SlashCmdList.NEMDIAGEND = function() Diag:Stop(); Msg("stopped. /nemo to read it.") end
+
+    SLASH_NEMDIAGCLEAR1 = "/nemc"
+    SlashCmdList.NEMDIAGCLEAR = function() Diag:Clear(); Diag:Refresh(); Msg("cleared.") end
+
+    SLASH_NEMDIAGOPEN1 = "/nemo"
+    SlashCmdList.NEMDIAGOPEN = function() Diag:Show() end
+
+    SLASH_NEMDIAGMARK1 = "/nemm"
+    SlashCmdList.NEMDIAGMARK = function(input)
+        local label = Trim(input)
+        Diag:Mark(label ~= "" and label or "mark")
+        Msg("marked.")
+    end
+
+    SLASH_NEMDIAGSNAP1 = "/nemd"
+    SlashCmdList.NEMDIAGSNAP = function(input)
+        Diag:AlertSnapshot(Trim(input))
+        Msg("snapshot captured.")
+    end
+end

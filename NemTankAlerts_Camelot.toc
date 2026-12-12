@@ -1,0 +1,46 @@
+## Interface: 16001
+## AllowLoadGameType: camelot
+## ExcludeLoadGameType: standard, classic
+## Title: Nem: Tank Alerts
+## Notes: Active mitigation, charge caps, safe resource caps, and short rotational cooldown alerts with voice cues for all 6 tank specializations. Type /nta to open options.
+## IconTexture: Interface\AddOns\NemTankAlerts\Media\logo
+## Author: Nemreaper
+## Version: 12.1.13
+## SavedVariables: NemTankAlertsSV, NemDiagnosticsDB
+## X-License: MIT
+
+Libs\LibStub\LibStub.lua
+Libs\CallbackHandler-1.0\CallbackHandler-1.0.lua
+Libs\LibSharedMedia-3.0\LibSharedMedia-3.0.lua
+Libs\LibSerialize\LibSerialize.lua
+Libs\LibDeflate\LibDeflate.lua
+
+# Localization System
+Locales\Locale.lua
+Locales\enUS.lua
+Locales\deDE.lua
+Locales\esES.lua
+Locales\esMX.lua
+Locales\frFR.lua
+Locales\itIT.lua
+Locales\koKR.lua
+Locales\ptBR.lua
+Locales\ruRU.lua
+Locales\zhCN.lua
+Locales\zhTW.lua
+
+# Drop-in UI Framework
+NemFramework.lua
+NemDiagnostics.lua
+NemVoiceDurations.lua
+
+# Core Engine & Settings
+NemTankAlerts.lua
+
+# WoW Forever: tank modules gated on the main talent tree
+Forever\ForeverGate.lua
+Forever\ForeverTank.lua
+Forever\ForeverVoices.lua
+Forever\Specs\Druid.lua
+Forever\Specs\Paladin.lua
+Forever\Specs\Warrior.lua
