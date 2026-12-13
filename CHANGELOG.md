@@ -2,6 +2,18 @@
 
 ---
 
+## v12.1.14 — December 13, 2026
+
+### WoW Forever — Protection Warrior & Protection Paladin
+
+- **Protection Warrior Revenge is now baseline.** Revenge alerts no longer require the optional Improved Revenge talent and fire whenever Revenge becomes usable for any Protection Warrior.
+- **Added Protection Paladin Hammer of the Righteous.** Tracks the level 40 Hammer of the Righteous cooldown in WoW Forever, reusing the bundled voice cue across all supported locales.
+- **Shield-gated usability checks.** WoW Forever Shield Slam, Holy Shield, and Hammer of the Righteous now check spell usability ignoring Rage/Mana so alerts suppress when no shield is equipped and still fire when short on resource.
+
+### Bug Fixes
+
+- **Safer `/nta toggle` command.** Guarded against missing profile database state so `/nta toggle` cannot raise a Lua error before initialization completes.
+
 ## v12.1.13 — December 5, 2026
 
 ### Patch 12.2 PTR Compatibility

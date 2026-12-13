@@ -553,13 +553,15 @@ local function UsableChanged()
     if not entry then return nil end
     local changed
     for _, alert in ipairs(entry.usableAlerts) do
-        local spellID = Rank(alert, true)
-        if spellID then
-            local before = usableCache[alert]
-            ReadUsable(alert, spellID)
-            if usableCache[alert] ~= before then
-                changed = changed or {}
-                changed[#changed + 1] = spellID
+        if Forever.TalentState(alert) ~= false then
+            local spellID = Rank(alert, true)
+            if spellID then
+                local before = usableCache[alert]
+                ReadUsable(alert, spellID)
+                if usableCache[alert] ~= before then
+                    changed = changed or {}
+                    changed[#changed + 1] = spellID
+                end
             end
         end
     end

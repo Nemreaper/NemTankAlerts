@@ -10,7 +10,7 @@ _G.NemTankAlerts = NTA
 ns.NTA = NTA
 NTA.UI = UI
 
-local NTA_VERSION = "12.1.13"
+local NTA_VERSION = "12.1.14"
 local NTA_MEDIA = "Interface\\AddOns\\NemTankAlerts\\Media\\"
 local NTA_FOREVER_MEDIA = "Interface\\AddOns\\NemTankAlerts\\Forever\\Media\\"
 local NTA_FONTS = "Interface\\AddOns\\NemTankAlerts\\Fonts\\"
@@ -4105,7 +4105,7 @@ function NTA:HandleSlashCommand(message)
         self:SetEnabled(false)
         Msg(L["Addon disabled."])
     elseif command == "toggle" then
-        if self:SetEnabled(not self.db.enabled) then Msg(L["Addon enabled."])
+        if self.db and self:SetEnabled(not self.db.enabled) then Msg(L["Addon enabled."])
         else Msg(L["Addon disabled."]) end
     elseif command == "test" then
         self:ToggleTestMode()

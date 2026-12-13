@@ -11,7 +11,8 @@ NTA.Forever.RegisterClass({ class = "PALADIN", className = "Paladin", modules = 
             sound = "Paladin: Holy Shield", soundFile = "paladin_holy_shield.ogg", foreverMedia = true,
             priority = NTA.VOICE_PRIO_HIGH, rank = 2, yOffset = 75,
             defaultColor = { r = 0.302, g = 0.733, b = 1.000 },
-            requires = { node = 105628, entry = 130352, spells = { 20925, 20927, 20928, 1239570 } } },
+            requires = { node = 105628, entry = 130352, spells = { 20925, 20927, 20928, 1239570 } },
+            usable = "ignorePower" },
         -- Retail tracks Consecration as a refresh ledger; Forever has no readable ground effect, so it is a cooldown.
         { key = "consecration_ready", kind = "ability", ranks = { 26573, 20116, 20922, 20923, 20924 },
             usesCharges = false, baseCooldown = 8,
@@ -42,5 +43,14 @@ NTA.Forever.RegisterClass({ class = "PALADIN", className = "Paladin", modules = 
                 { node = 110879, entry = 137877 },
                 { node = 110875, entry = 137873 },
             } } },
+        -- Trainer spell at level 40; shares cooldown category 2404 with Holy Strike.
+        { key = "hammer_of_the_righteous_ready", kind = "ability", ranks = { 407632 },
+            usesCharges = false, baseCooldown = 6,
+            label = "%s", spellFallback = "Hammer of the Righteous",
+            text = "%s READY", textSpellFallback = "HAMMER OF THE RIGHTEOUS",
+            sound = "Paladin: Hammer of the Righteous", soundFile = "paladin_protection_hammer_of_the_righteous.ogg",
+            priority = NTA.VOICE_PRIO_NORMAL, rank = 6, yOffset = -25,
+            defaultColor = { r = 0.271, g = 0.902, b = 0.573 },
+            baseline = true, usable = "ignorePower" },
     } },
 } })

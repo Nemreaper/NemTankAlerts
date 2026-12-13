@@ -2,7 +2,7 @@
 
 Active mitigation, charge caps, safe resource caps, and short rotational cooldown alerts with voice cues for all 6 tank specializations. Type /nta to open options.
 
-Latest release: **`v12.1.13`**
+Latest release: **`v12.1.14`**
 
 ## Supported Game Versions
 

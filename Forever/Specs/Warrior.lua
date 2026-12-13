@@ -20,7 +20,8 @@ NTA.Forever.RegisterClass({ class = "WARRIOR", className = "Warrior", modules = 
             sound = "Warrior: Shield Slam", soundFile = "warrior_protection_shield_slam.ogg",
             priority = NTA.VOICE_PRIO_HIGH, rank = 2, yOffset = 50,
             defaultColor = { r = 0.208, g = 0.855, b = 0.980 },
-            requires = { node = 105959, entry = 130689, spells = { 23922, 23923, 23924, 23925 } } },
+            requires = { node = 105959, entry = 130689, spells = { 23922, 23923, 23924, 23925 } },
+            usable = "ignorePower" },
         { key = "thunder_clap_ready", kind = "ability", ranks = { 6343, 8198, 8204, 8205, 11580, 11581 },
             usesCharges = false, baseCooldown = 6,
             label = "%s", spellFallback = "Thunder Clap",
@@ -37,6 +38,6 @@ NTA.Forever.RegisterClass({ class = "WARRIOR", className = "Warrior", modules = 
             sound = "Warrior: Revenge", soundFile = "warrior_revenge.ogg", foreverMedia = true,
             priority = NTA.VOICE_PRIO_HIGH, rank = 4, yOffset = 0,
             defaultColor = { r = 1.000, g = 0.400, b = 0.251 },
-            requires = { node = 105969, entry = 130699 }, usable = "strict" },
+            baseline = true, usable = "strict" },
     } },
 } })
