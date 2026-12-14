@@ -10,7 +10,7 @@ _G.NemTankAlerts = NTA
 ns.NTA = NTA
 NTA.UI = UI
 
-local NTA_VERSION = "12.1.14"
+local NTA_VERSION = "12.1.15"
 local NTA_MEDIA = "Interface\\AddOns\\NemTankAlerts\\Media\\"
 local NTA_FOREVER_MEDIA = "Interface\\AddOns\\NemTankAlerts\\Forever\\Media\\"
 local NTA_FONTS = "Interface\\AddOns\\NemTankAlerts\\Fonts\\"
@@ -2949,10 +2949,14 @@ function NTA:BuildOptionsPanel()
     gateLogo:SetPoint("CENTER", gateSeat, "CENTER", 0, 0)
     local gateFrameTex = gateLogo:CreateTexture(nil, "ARTWORK", nil, 0)
     gateFrameTex:SetAllPoints(true)
-    gateFrameTex:SetTexture(NTA_MEDIA .. "emblem-frame")
+    gateFrameTex:SetTexture(NTA_MEDIA .. "emblem-frame", nil, nil, "TRILINEAR")
+    if gateFrameTex.SetSnapToPixelGrid then gateFrameTex:SetSnapToPixelGrid(false) end
+    if gateFrameTex.SetTexelSnappingBias then gateFrameTex:SetTexelSnappingBias(0) end
     local gateMarkTex = gateLogo:CreateTexture(nil, "ARTWORK", nil, 1)
     gateMarkTex:SetAllPoints(true)
-    gateMarkTex:SetTexture(NTA_MEDIA .. "emblem-mark")
+    gateMarkTex:SetTexture(NTA_MEDIA .. "emblem-mark", nil, nil, "TRILINEAR")
+    if gateMarkTex.SetSnapToPixelGrid then gateMarkTex:SetSnapToPixelGrid(false) end
+    if gateMarkTex.SetTexelSnappingBias then gateMarkTex:SetTexelSnappingBias(0) end
     panel:TrackColor(function(r, g, b)
         local lr, lg, lb = UI.ComputeLightColor(r, g, b)
         gateMarkTex:SetVertexColor(lr, lg, lb, 1)

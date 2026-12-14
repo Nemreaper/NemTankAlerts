@@ -834,14 +834,14 @@ function UI:CreatePanel(opts)
             if opts.emblemFrame then
                 local frameTex = emblemBox:CreateTexture(nil, "ARTWORK", nil, 0)
                 frameTex:SetAllPoints(true)
-                frameTex:SetTexture(opts.emblemFrame)
+                frameTex:SetTexture(opts.emblemFrame, nil, nil, "TRILINEAR")
                 DisablePixelSnap(frameTex)
                 emblemBox.frameTex = frameTex
             end
             if opts.emblemMark then
                 local markTex = emblemBox:CreateTexture(nil, "ARTWORK", nil, 1)
                 markTex:SetAllPoints(true)
-                markTex:SetTexture(opts.emblemMark)
+                markTex:SetTexture(opts.emblemMark, nil, nil, "TRILINEAR")
                 DisablePixelSnap(markTex)
                 P:TrackColor(function(r, g, b)
                     local lr, lg, lb = UI.ComputeLightColor(r, g, b)
@@ -867,12 +867,8 @@ function UI:CreatePanel(opts)
             local logoTex = seatBox:CreateTexture(nil, "ARTWORK", nil, 1)
             logoTex:SetSize(22, 22)
             logoTex:SetPoint("CENTER", seatBox, "CENTER", 0, 0)
-            logoTex:SetTexture(opts.logo)
+            logoTex:SetTexture(opts.logo, nil, nil, "TRILINEAR")
             DisablePixelSnap(logoTex)
-            P:TrackColor(function(r, g, b)
-                local lr, lg, lb = UI.ComputeLightColor(r, g, b)
-                logoTex:SetVertexColor(lr, lg, lb, 1)
-            end)
             P.logoFrame = seatBox
             leftAnchor = seatBox
             leftOffset = 8
@@ -4934,13 +4930,13 @@ local function BuildSettingsStub(P)
         if opts.emblemFrame then
             local ft = emblemBox:CreateTexture(nil, "ARTWORK", nil, 0)
             ft:SetAllPoints(true)
-            ft:SetTexture(opts.emblemFrame)
+            ft:SetTexture(opts.emblemFrame, nil, nil, "TRILINEAR")
             DisablePixelSnap(ft)
         end
         if opts.emblemMark then
             local mt = emblemBox:CreateTexture(nil, "ARTWORK", nil, 1)
             mt:SetAllPoints(true)
-            mt:SetTexture(opts.emblemMark)
+            mt:SetTexture(opts.emblemMark, nil, nil, "TRILINEAR")
             DisablePixelSnap(mt)
             P:TrackColor(function(r, g, b)
                 local lr, lg, lb = UI.ComputeLightColor(r, g, b)
@@ -4960,12 +4956,8 @@ local function BuildSettingsStub(P)
         local logoTex = seatBox:CreateTexture(nil, "ARTWORK", nil, 1)
         logoTex:SetSize(30, 30)
         logoTex:SetPoint("CENTER", seatBox, "CENTER", 0, 0)
-        logoTex:SetTexture(opts.logo)
+        logoTex:SetTexture(opts.logo, nil, nil, "TRILINEAR")
         DisablePixelSnap(logoTex)
-        P:TrackColor(function(r, g, b)
-            local lr, lg, lb = UI.ComputeLightColor(r, g, b)
-            logoTex:SetVertexColor(lr, lg, lb, 1)
-        end)
         topY = topY - 54
     end
 
