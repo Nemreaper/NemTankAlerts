@@ -10,7 +10,7 @@ _G.NemTankAlerts = NTA
 ns.NTA = NTA
 NTA.UI = UI
 
-local NTA_VERSION = "12.1.15"
+local NTA_VERSION = "12.1.16"
 local NTA_MEDIA = "Interface\\AddOns\\NemTankAlerts\\Media\\"
 local NTA_FOREVER_MEDIA = "Interface\\AddOns\\NemTankAlerts\\Forever\\Media\\"
 local NTA_FONTS = "Interface\\AddOns\\NemTankAlerts\\Fonts\\"
@@ -29,7 +29,6 @@ NTA.VOICE_PRIO_CRITICAL = 4
 local pairs, ipairs = pairs, ipairs
 local math_abs, math_floor, math_max, math_min = math.abs, math.floor, math.max, math.min
 local string_format, string_lower = string.format, string.lower
-local string_upper = string.upper
 local table_insert, table_sort = table.insert, table.sort
 local type, tostring = type, tostring
 local pcall = pcall
@@ -1382,6 +1381,76 @@ end
 -- English template goes with it so the two halves cannot disagree. This is the
 -- same contract the sibling addons use, so a translator sees one template per
 -- phrasing instead of one string per spell.
+function NTA._UpperUTF8(s)
+    if type(s) ~= "string" or s == "" then return s end
+    local sbyte, schar, ssub = string.byte, string.char, string.sub
+    local out = {}
+    local i, len = 1, #s
+    while i <= len do
+        local b1 = sbyte(s, i)
+        if b1 == 0x7C and i < len then
+            -- Preserve WoW escape sequences (|cAARRGGBB, |r, ||) intact.
+            local b2 = sbyte(s, i + 1)
+            if b2 == 0x63 and i + 9 <= len and ssub(s, i + 2, i + 9):match("^[0-9a-fA-F]+$") then
+                out[#out + 1] = ssub(s, i, i + 9)
+                i = i + 10
+            elseif b2 == 0x72 or b2 == 0x7C then
+                out[#out + 1] = ssub(s, i, i + 1)
+                i = i + 2
+            else
+                out[#out + 1] = "|"
+                i = i + 1
+            end
+        elseif b1 >= 0x61 and b1 <= 0x7A then
+            out[#out + 1] = schar(b1 - 32)
+            i = i + 1
+        elseif b1 == 0xC3 and i < len then
+            local b2 = sbyte(s, i + 1)
+            if (b2 >= 0xA0 and b2 <= 0xB6) or (b2 >= 0xB8 and b2 <= 0xBE) then
+                out[#out + 1] = schar(0xC3, b2 - 0x20)
+            elseif b2 == 0x9F then
+                out[#out + 1] = "SS"
+            elseif b2 == 0xBF then
+                out[#out + 1] = schar(0xC5, 0xB8)
+            else
+                out[#out + 1] = ssub(s, i, i + 1)
+            end
+            i = i + 2
+        elseif b1 == 0xD0 and i < len then
+            local b2 = sbyte(s, i + 1)
+            if b2 >= 0xB0 and b2 <= 0xBF then
+                out[#out + 1] = schar(0xD0, b2 - 0x20)
+            else
+                out[#out + 1] = ssub(s, i, i + 1)
+            end
+            i = i + 2
+        elseif b1 == 0xD1 and i < len then
+            local b2 = sbyte(s, i + 1)
+            if b2 >= 0x80 and b2 <= 0x8F then
+                out[#out + 1] = schar(0xD0, b2 + 0x20)
+            elseif b2 == 0x91 then
+                out[#out + 1] = schar(0xD0, 0x81)
+            else
+                out[#out + 1] = ssub(s, i, i + 1)
+            end
+            i = i + 2
+        elseif b1 >= 0xC2 and b1 <= 0xDF and i < len then
+            out[#out + 1] = ssub(s, i, i + 1)
+            i = i + 2
+        elseif b1 >= 0xE0 and b1 <= 0xEF and i + 2 <= len then
+            out[#out + 1] = ssub(s, i, i + 2)
+            i = i + 3
+        elseif b1 >= 0xF0 and b1 <= 0xF4 and i + 3 <= len then
+            out[#out + 1] = ssub(s, i, i + 3)
+            i = i + 4
+        else
+            out[#out + 1] = ssub(s, i, i)
+            i = i + 1
+        end
+    end
+    return table.concat(out)
+end
+
 local function GetAlertString(module, alert, field, spellID)
     local template = alert[field]
     if type(template) ~= "string" or template == "" then return nil end
@@ -1400,7 +1469,7 @@ local function GetAlertString(module, alert, field, spellID)
     elseif english then
         name = source.textSpellFallback or source.spellFallback
     else
-        name = string_upper(name)
+        name = NTA._UpperUTF8(name)
     end
     if type(name) ~= "string" or name == "" then return nil end
     local ok, rendered = pcall(string_format, value, name)
@@ -3982,6 +4051,7 @@ local function HandleEvent(event, ...)
         voice.combatStartUsed = false
         Wipe(state.ledger)
         CancelWake()
+        if specReadDegraded then NTA:ActivateCurrentSpec() end
         EvaluateSourceEvent("combat-end")
     elseif event == "UNIT_POWER_UPDATE" or event == "UNIT_MAXPOWER" then
         local unit = PlainString((...))
@@ -4023,12 +4093,14 @@ end
 
 local eventFrame = CreateFrame("Frame", "NemTankAlertsEventFrame")
 for _, event in ipairs({
-    "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "PLAYER_SPECIALIZATION_CHANGED",
+    "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD",
     "TRAIT_CONFIG_UPDATED", "SPELLS_CHANGED", "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED",
-    "UNIT_POWER_UPDATE", "UNIT_MAXPOWER",
     "PLAYER_DEAD", "PLAYER_ALIVE", "PLAYER_UNGHOST", "RUNE_POWER_UPDATE",
-    "SPELL_UPDATE_COOLDOWN", "SPELL_UPDATE_CHARGES", "UNIT_SPELLCAST_SUCCEEDED",
+    "SPELL_UPDATE_COOLDOWN", "SPELL_UPDATE_CHARGES",
 }) do eventFrame:RegisterEvent(event) end
+for _, event in ipairs({
+    "PLAYER_SPECIALIZATION_CHANGED", "UNIT_POWER_UPDATE", "UNIT_MAXPOWER", "UNIT_SPELLCAST_SUCCEEDED",
+}) do eventFrame:RegisterUnitEvent(event, "player") end
 
 eventFrame:SetScript("OnEvent", function(_, event, ...)
     local started = PerfStart()
@@ -4089,6 +4161,32 @@ function NTA:RunDebug()
     end
 end
 
+function NTA._LocalizedSpecName(specID, fallback)
+    if type(specID) == "number" then
+        local getSpec = C_SpecializationInfo and C_SpecializationInfo.GetSpecialization or GetSpecialization
+        local getInfo = C_SpecializationInfo and C_SpecializationInfo.GetSpecializationInfo or GetSpecializationInfo
+        if type(getSpec) == "function" and type(getInfo) == "function" then
+            local okIndex, index = pcall(getSpec)
+            index = okIndex and PlainNumber(index) or nil
+            if index then
+                local okInfo, id, name = pcall(getInfo, index)
+                if okInfo and PlainNumber(id) == specID and not IsSecret(name) then
+                    local accessible = true
+                    local canAccess = _G.canaccessvalue
+                    if type(canAccess) == "function" then
+                        local okAccess, allowed = pcall(canAccess, name)
+                        accessible = okAccess and allowed == true
+                    end
+                    if accessible and type(name) == "string" and name ~= "" then
+                        return name
+                    end
+                end
+            end
+        end
+    end
+    return fallback
+end
+
 function NTA:HandleSlashCommand(message)
     message = PlainString(message) or ""
     local command, argument = message:match("^%s*(%S*)%s*(.-)%s*$")
@@ -4120,7 +4218,7 @@ function NTA:HandleSlashCommand(message)
     elseif command == "lock" then
         self:SetFrameUnlocked(false)
     elseif command == "status" then
-        local specName = module and module.specName or L["None"]
+        local specName = module and NTA._LocalizedSpecName(state.activeSpecID, module.specName) or L["None"]
         Msg(string_format(L["Current Spec: %s (ID: %s)"], specName, tostring(state.activeSpecID or 0)))
         Msg("  " .. L["Enable Addon"] .. ": " .. tostring(self.db and self.db.enabled or false))
         Msg("  " .. L["Active Profile"] .. ": "

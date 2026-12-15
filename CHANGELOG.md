@@ -2,6 +2,16 @@
 
 ---
 
+## v12.1.16 — December 14, 2026
+
+### Performance, Reliability & Localization Fixes
+
+- **Reduced raid and battleground event overhead.** Filtered `PLAYER_SPECIALIZATION_CHANGED`, `UNIT_POWER_UPDATE`, `UNIT_MAXPOWER`, and `UNIT_SPELLCAST_SUCCEEDED` to the `player` unit via `RegisterUnitEvent`, stopping non-player casts and resource ticks in large groups from firing into addon handlers.
+- **Fixed non-English uppercase HUD alert text.** Replaced ASCII-only uppercase formatting with UTF-8-aware uppercasing so accented Latin letters (German, Spanish, French, Italian, Portuguese) and Cyrillic spell names (Russian) render properly capitalized on HUD alerts without altering color escape sequences.
+- **Cleared combat-lockdown spec state immediately on combat exit.** Leaving combat (`PLAYER_REGEN_ENABLED`) now reconciles spec detection right away when a mid-combat read was restricted.
+- **Localized `/nta status` spec output.** `/nta status` now displays the client's localized specialization name via guarded `C_SpecializationInfo` calls, falling back cleanly to the English module name if unavailable.
+- **Unified Simplified and Traditional Chinese alert terminology.** Standardized the options labels in `zhCN` and `zhTW` on consistent terminology (`提醒` / `单提醒模式` and `提醒` / `單一提醒模式`).
+
 ## v12.1.15 — December 13, 2026
 
 ### UI & Visual Polish
