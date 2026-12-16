@@ -4,9 +4,16 @@ Active mitigation, charge caps, safe resource caps, and short rotational cooldow
 
 [Download on CurseForge](https://www.curseforge.com/wow/addons/nem-tank-alerts) · [Download GitHub ZIP (v12.1.16)](https://github.com/Nemreaper/NemTankAlerts/releases/latest) · [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)
 
+![Nem: Tank Alerts](images/cover.png)
+
+<details>
+<summary>Screenshots</summary>
+
 ![Protection Paladin active mitigation and resource alerts](https://media.forgecdn.net/attachments/2295/110/tank-g1-hero-jpg.jpg)
 
 *Protection Paladin active mitigation and resource alerts. From the [public CurseForge gallery](https://www.curseforge.com/wow/addons/nem-tank-alerts/gallery).*
+
+</details>
 
 ## Download and install
 
