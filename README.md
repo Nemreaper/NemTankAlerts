@@ -1,8 +1,20 @@
 # Nem: Tank Alerts
 
-Active mitigation, charge caps, safe resource caps, and short rotational cooldown alerts with voice cues for all 6 tank specializations. Type /nta to open options.
+Keep active mitigation and short tank cooldowns visible with text and voice alerts.
 
-Latest release: **`v12.1.16`**
+[Download on CurseForge](https://www.curseforge.com/wow/addons/nem-tank-alerts) · [Download the GitHub ZIP](https://github.com/Nemreaper/NemTankAlerts/releases/latest)
+
+![Protection Paladin active mitigation and resource alerts](https://media.forgecdn.net/attachments/2295/110/tank-g1-hero-jpg.jpg)
+
+*Protection Paladin active mitigation and resource alerts. From the [public CurseForge gallery](https://www.curseforge.com/wow/addons/nem-tank-alerts/gallery).*
+
+## Start here
+
+1. Install the addon with CurseForge, or extract the release ZIP into `Interface/AddOns/`.
+2. Restart WoW or run `/reload`, then enter `/nta` to open options.
+3. Use the options preview to check placement and readability, then choose the alerts you want for your spec.
+
+Requires World of Warcraft Retail or WoW Forever. The supported interface versions and manual installation steps are below.
 
 ## Supported Game Versions
 
