@@ -100,14 +100,14 @@ local strings = {
     ["Expand"] = "Expand", ["Filter alerts..."] = "Filter alerts...",
     ["Gotham Narrow Ultra default"] = "Gotham Narrow Ultra default",
     ["HUD Typography"] = "HUD Typography",
-    ["Higher preempts lower · Generic SFX bypass queue"] =
-        "Higher preempts lower · Generic SFX bypass queue",
+    ["Higher orders first · All cues share pacing"] =
+        "Higher orders first · All cues share pacing",
     ["Import / Export"] = "Import / Export", ["Live HUD"] = "Live HUD",
     ["Maintenance"] = "Maintenance", ["Mute All"] = "Mute All",
     ["Open Configuration"] = "Open Configuration",
     ["Opens in a movable dark-slate window so Blizzard's Settings menu never covers your combat HUD while positioning or testing alerts."] =
         "Opens in a movable dark-slate window so Blizzard's Settings menu never covers your combat HUD while positioning or testing alerts.",
-    ["Preempts all"] = "Preempts all", ["Reset"] = "Reset",
+    ["Highest priority"] = "Highest priority", ["Reset"] = "Reset",
     ["Single Alert Mode"] = "Single Alert Mode", ["Spec Alerts"] = "Spec Alerts",
     ["Standard alerts"] = "Standard alerts", ["Text:"] = "Text:",
     ["Unmute All"] = "Unmute All", ["Urgent / CC"] = "Urgent / CC",

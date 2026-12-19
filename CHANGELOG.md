@@ -2,6 +2,16 @@
 
 ---
 
+## v12.1.17 — December 19, 2026
+
+### Reliability, Suppression & Localization Fixes
+
+- **Retained cooldown tracking across chained GCDs.** Proven ability cooldown expiries are preserved across back-to-back global cooldowns so ready alerts stay accurately timed during continuous casts.
+- **Independent WoW Forever Warrior Revenge cooldown tracking.** WoW Forever Protection Warrior Revenge now tracks its cooldown independently of usability procs, so a proc triggered during a global cooldown still fires immediately when Revenge is off cooldown.
+- **Event-driven special-state and mount suppression.** Alerts now suppress during vehicles, override action bars, pet battles, and out-of-combat mounting or flight paths, without replaying stale voice cues when leaving those states.
+- **Hardened character profile identity and diagnostics.** Strengthened regional two-name character identity handling and added secret-value and cross-addon upgrade guards to `NemDiagnostics` (`/nemdiag`).
+- **Spell name cache retry, UTF-8 uppercasing, and Audio legend polish.** Retries cold-cache spell name lookups cleanly, applies UTF-8-aware uppercasing to alert text, and updates the Audio voice-priority legend copy across all 11 supported locales.
+
 ## v12.1.16 — December 14, 2026
 
 ### Performance, Reliability & Localization Fixes

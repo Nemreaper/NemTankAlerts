@@ -138,6 +138,10 @@ end
 
 -- Read on rank events and on activation, so Evaluate never walks the spellbook.
 local rankCache, rankRead = {}, {}
+-- Independent cooldown readiness for usable-gated alerts (e.g. Warrior Revenge), so
+-- a mid-GCD usable proc can prove cooldown readiness even when the spell was hidden
+-- as not-usable before the GCD started.
+local cdReadyAt = {}
 
 local function Rank(alert, record)
     if rankRead[alert] then return rankCache[alert] end
@@ -153,7 +157,10 @@ function Forever.RefreshRanks(entry)
     if not entry then return false end
     for _, alert in ipairs(entry.module.alerts) do
         local value = Forever.KnownRank(alert.ranks)
-        if not rankRead[alert] or rankCache[alert] ~= value then changed = true end
+        if not rankRead[alert] or rankCache[alert] ~= value then
+            changed = true
+            cdReadyAt[alert] = nil
+        end
         rankRead[alert], rankCache[alert] = true, value
     end
     return changed
@@ -161,6 +168,85 @@ end
 
 -- Last usable answer per alert: true, false or "unknown". Absent until first read.
 local usableCache = {}
+
+local function PlainField(record, key, expectedType)
+    if IsSecret(record) or type(record) ~= "table" then return nil, false end
+    local ok, value = pcall(function() return record[key] end)
+    if not ok or IsSecret(value) then return nil, false end
+    if expectedType and type(value) ~= expectedType then return nil, false end
+    return value, true
+end
+
+local function SampleUsableCooldown(alert, spellID, cooldownEvent)
+    if not (C_Spell and type(C_Spell.GetSpellCooldown) == "function") then return end
+    local ok, info = pcall(C_Spell.GetSpellCooldown, spellID)
+    if not ok or IsSecret(info) or type(info) ~= "table" then return end
+
+    local enabled, enabledKnown = PlainField(info, "isEnabled", "boolean")
+    if not enabledKnown then return end
+    if not enabled then cdReadyAt[alert] = nil; return end
+
+    local onGCD
+    if cooldownEvent then
+        local gcd, gcdKnown = PlainField(info, "isOnGCD", "boolean")
+        if gcdKnown then onGCD = gcd end
+        if onGCD == true then return end
+    end
+
+    local active, activeKnown = PlainField(info, "isActive", "boolean")
+    if activeKnown and active == false then
+        cdReadyAt[alert] = { spellID = spellID, at = 0 }
+        return
+    end
+
+    local duration, durKnown = PlainField(info, "duration", "number")
+    if not durKnown then
+        if activeKnown and active == true and onGCD == false then
+            cdReadyAt[alert] = nil
+        end
+        return
+    end
+    if duration < 0 then return end
+    if duration == 0 then
+        cdReadyAt[alert] = { spellID = spellID, at = 0 }
+        return
+    end
+    if duration <= 2 and onGCD ~= false and alert.baseCooldown > 2 then
+        return
+    end
+    local startTime, startKnown = PlainField(info, "startTime", "number")
+    if not startKnown then
+        cdReadyAt[alert] = nil
+        return
+    end
+    cdReadyAt[alert] = { spellID = spellID, at = startTime + duration }
+end
+
+local function ClearUsableCooldowns(entry)
+    if entry then
+        for _, alert in ipairs(entry.usableAlerts) do cdReadyAt[alert] = nil end
+    else
+        for alert in pairs(cdReadyAt) do cdReadyAt[alert] = nil end
+    end
+end
+
+local function RefreshUsableCooldowns(entry, cooldownEvent)
+    if not entry then return end
+    for _, alert in ipairs(entry.usableAlerts) do
+        if Forever.TalentState(alert) ~= false then
+            local spellID = Rank(alert, false)
+            if type(spellID) == "number" then
+                local cached = cdReadyAt[alert]
+                if cached and cached.spellID ~= spellID then cdReadyAt[alert] = nil end
+                SampleUsableCooldown(alert, spellID, cooldownEvent)
+            else
+                cdReadyAt[alert] = nil
+            end
+        else
+            cdReadyAt[alert] = nil
+        end
+    end
+end
 
 local function UsableNow(alert, spellID)
     if not (C_Spell and type(C_Spell.IsSpellUsable) == "function") then return nil end
@@ -223,7 +309,13 @@ local function Resolve(alert, record)
     end
 
     if unknown then return Answer(alert, record, nil, nil, unknown) end
-    return Answer(alert, record, spellID, true, "ok")
+    local provenAt
+    if record and alert.usable then
+        local cached = cdReadyAt[alert]
+        if cached and cached.spellID == spellID then provenAt = cached.at end
+    end
+    if record then resolution[alert] = "ok" end
+    return spellID, true, provenAt
 end
 
 function Forever.Resolve(alert) return Resolve(alert, true) end
@@ -455,6 +547,7 @@ function Forever.Route()
     local entry = SelectEntry(PlayerClass())
     local changed = Forever.selected ~= entry
     Forever.selected = entry
+    if changed then ClearUsableCooldowns() end
     return changed
 end
 
@@ -523,10 +616,31 @@ function NTA:ActivateCurrentSpec(...)
     return coreActivateCurrentSpec(self, ...)
 end
 
+local inUsableReeval = 0
 local coreEvaluateCurrentSpec = NTA.EvaluateCurrentSpec
-function NTA:EvaluateCurrentSpec(...)
+function NTA:EvaluateCurrentSpec(reason, context, ...)
+    local entry = ActiveEntry()
+    if entry then
+        if reason == "death" or reason == "opaque-cast" then
+            ClearUsableCooldowns(entry)
+        elseif reason == "own-cast" and inUsableReeval == 0 then
+            if type(context) == "number" then
+                for _, alert in ipairs(entry.usableAlerts) do
+                    for _, rankID in ipairs(alert.ranks) do
+                        if rankID == context then cdReadyAt[alert] = nil; break end
+                    end
+                end
+            end
+        elseif reason == "cooldown" then
+            RefreshUsableCooldowns(entry, true)
+        elseif reason == "activate" or reason == "combat-start" or reason == "combat-end"
+            or reason == "life-state" or reason == "forever-gate" or reason == "forever-rank"
+            or reason == "context" then
+            RefreshUsableCooldowns(entry, false)
+        end
+    end
     evaluating = evaluating + 1
-    local ok, result = pcall(coreEvaluateCurrentSpec, self, ...)
+    local ok, result = pcall(coreEvaluateCurrentSpec, self, reason, context, ...)
     evaluating = evaluating - 1
     if not ok then error(result, 0) end
     return result
@@ -573,10 +687,15 @@ end
 -- cooldown inside the GCD, and the engine cannot prove a GCD here (spell 61304 is absent at 70888).
 local function ReevaluateUsable(spellIDs)
     if not spellIDs or not ActiveEntry() then return end
-    for _, spellID in ipairs(spellIDs) do
-        Log("usable changed spell=%s", tostring(spellID))
-        NTA:EvaluateCurrentSpec("own-cast", spellID)
-    end
+    inUsableReeval = inUsableReeval + 1
+    local ok, err = pcall(function()
+        for _, spellID in ipairs(spellIDs) do
+            Log("usable changed spell=%s", tostring(spellID))
+            NTA:EvaluateCurrentSpec("own-cast", spellID)
+        end
+    end)
+    inUsableReeval = inUsableReeval - 1
+    if not ok then error(err, 0) end
 end
 
 local function FormChanged()
