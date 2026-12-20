@@ -121,6 +121,16 @@ local strings = {
     ["Share or paste a Nem profile string"] = "Share or paste a Nem profile string",
     ["Steady Inspect"] = "Steady Inspect",
     ["Profile name..."] = "Profile name...", ["Select…"] = "Select…",
+    ["Mute Already-Ready Spells on Pull"] = "Mute Already-Ready Spells on Pull",
+    ["Cap Buffer:"] = "Cap Buffer:",
+    ["Disable in Town / Rest Areas"] = "Disable in Town / Rest Areas",
+    ["Mute Voice in Solo World"] = "Mute Voice in Solo World",
+    ["Only Feral Combat (Druid), Protection (Paladin), and Protection (Warrior) tank builds are supported."] =
+        "Only Feral Combat (Druid), Protection (Paladin), and Protection (Warrior) tank builds are supported.",
+    ["Play Cue"] = "Play Cue",
+    ["Active"] = "Active", ["Untalented"] = "Untalented",
+    ["Not in your current talent build — will activate automatically if talented"] =
+        "Not in your current talent build — will activate automatically if talented",
 }
 
 L:SetDefaultStrings(strings)

@@ -2,7 +2,7 @@
 
 Active mitigation, charge caps, safe resource caps, and short rotational cooldown alerts with voice cues for all 6 WoW tank specs (Retail and WoW Forever).
 
-[Download on CurseForge](https://www.curseforge.com/wow/addons/nem-tank-alerts) · [Download GitHub ZIP (v12.1.17)](https://github.com/Nemreaper/NemTankAlerts/releases/latest) · [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)
+[Download on CurseForge](https://www.curseforge.com/wow/addons/nem-tank-alerts) · [Download GitHub ZIP (v12.1.18)](https://github.com/Nemreaper/NemTankAlerts/releases/latest) · [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)
 
 ![Nem: Tank Alerts](images/cover.png)
 
@@ -17,7 +17,7 @@ Active mitigation, charge caps, safe resource caps, and short rotational cooldow
 
 ## Download and install
 
-Latest release: **v12.1.17** (see [CHANGELOG.md](CHANGELOG.md)).
+Latest release: **v12.1.18** (see [CHANGELOG.md](CHANGELOG.md)).
 
 - **CurseForge (recommended):** Install from [CurseForge](https://www.curseforge.com/wow/addons/nem-tank-alerts).
 - **Manual ZIP:** Download the latest `.zip` from [GitHub Releases](https://github.com/Nemreaper/NemTankAlerts/releases/latest) and extract `NemTankAlerts` into your `Interface/AddOns/` folder.
@@ -25,7 +25,7 @@ Latest release: **v12.1.17** (see [CHANGELOG.md](CHANGELOG.md)).
 
 ### Supported game versions
 
-- **World of Warcraft Retail:** Interface `120105, 120200, 120107, 120100, 120007, 120005, 120001` (`NemTankAlerts.toc`)
+- **World of Warcraft Retail:** Interface `120200, 120107, 120105, 120100, 120007, 120005, 120001` (`NemTankAlerts.toc`)
 - **WoW Forever (Camelot):** Interface `16001` (`NemTankAlerts_Camelot.toc`)
 
 ## Usage

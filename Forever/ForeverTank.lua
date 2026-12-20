@@ -33,13 +33,18 @@ local ALERT_FIELDS = {
     label = true, spellFallback = true, text = true, textSpellFallback = true,
     sound = true, soundFile = true, foreverMedia = true, priority = true, rank = true,
     yOffset = true, defaultColor = true, requires = true, baseline = true, form = true, usable = true,
+    defaultEnabled = true, defaultSoundEnabled = true, exclusiveGroup = true,
 }
 local FORMS = { bear = true }
 -- strict: C_Spell.IsSpellUsable as is. ignorePower: usable or only short of power.
 local USABLE_MODES = { strict = true, ignorePower = true }
 
 local function IsSecret(value)
-    return issecretvalue ~= nil and issecretvalue(value) == true
+    if type(issecretvalue) ~= "function" then return true end
+    local ok, result = pcall(issecretvalue, value)
+    if not ok then return true end
+    if result == false then return false end
+    return true
 end
 
 local function ReadNumber(fn, ...)
@@ -277,8 +282,6 @@ local function Answer(alert, record, spellID, known, reason)
     return spellID, known
 end
 
--- A definite false in any condition wins over an unreadable one. With record false the answer
--- is read live and leaves every cache as it was.
 local function Resolve(alert, record)
     local plan = plans[alert]
     if not plan or Forever.selected ~= plan.entry then return Answer(alert, record, nil, false, "not-selected") end
@@ -318,6 +321,10 @@ local function Resolve(alert, record)
     return spellID, true, provenAt
 end
 
+function Forever.MarkExclusiveSuppressed(alert)
+    if alert then resolution[alert] = "exclusive-group" end
+end
+
 function Forever.Resolve(alert) return Resolve(alert, true) end
 
 local function ResolveSpell(alert)
@@ -349,6 +356,13 @@ local function IsColor(value)
     end
     return true
 end
+
+local GENERIC_SOUNDS = {
+    ["Bell"] = true, ["Bleeper"] = true, ["Drums"] = true, ["Heartbeat Single"] = true,
+    ["Lamp"] = true, ["Metal Gear Spotted"] = true, ["Oh No"] = true, ["Ping"] = true,
+    ["Redfox"] = true, ["Robot Blip"] = true, ["Sharp Punch"] = true, ["Shotgun"] = true,
+    ["Sonar"] = true, ["Sonarr"] = true, ["Water Drop"] = true,
+}
 
 local VALID_PRIORITIES = {
     [NTA.VOICE_PRIO_LOW] = true, [NTA.VOICE_PRIO_NORMAL] = true,
@@ -407,7 +421,8 @@ local function ValidateAlert(path, alert, watch, keys, ranksSeen)
     for _, field in ipairs({ "label", "spellFallback", "text", "textSpellFallback" }) do
         if type(alert[field]) ~= "string" or alert[field] == "" then Fail(path, field .. " is required") end
     end
-    if type(alert.sound) ~= "string" or not alert.sound:find(": ", 1, true) then
+    if type(alert.sound) ~= "string"
+        or (not alert.sound:find(": ", 1, true) and not GENERIC_SOUNDS[alert.sound]) then
         Fail(path, "sound must be a stable voice name")
     end
     if type(alert.soundFile) ~= "string" or not alert.soundFile:match("^[%w_]+%.ogg$") then
@@ -427,6 +442,11 @@ local function ValidateAlert(path, alert, watch, keys, ranksSeen)
     if alert.requires ~= nil then ValidateRequirement(path, alert.requires, rankSet, watch) end
     if alert.form ~= nil and not FORMS[alert.form] then Fail(path, "unknown form " .. tostring(alert.form)) end
     if alert.usable ~= nil and not USABLE_MODES[alert.usable] then Fail(path, "unknown usable mode " .. tostring(alert.usable)) end
+    if alert.defaultEnabled ~= nil and type(alert.defaultEnabled) ~= "boolean" then Fail(path, "defaultEnabled must be a boolean") end
+    if alert.defaultSoundEnabled ~= nil and type(alert.defaultSoundEnabled) ~= "boolean" then Fail(path, "defaultSoundEnabled must be a boolean") end
+    if alert.exclusiveGroup ~= nil and (type(alert.exclusiveGroup) ~= "string" or alert.exclusiveGroup == "") then
+        Fail(path, "exclusiveGroup must be a non-empty string")
+    end
 end
 
 local usedSynthetic = {}

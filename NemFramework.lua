@@ -4,11 +4,17 @@ local UI = ns.UI
 
 local CreateFrame       = CreateFrame
 local CreateColor       = CreateColor
+local math_abs          = math.abs
 local math_ceil         = math.ceil
 local math_floor        = math.floor
 local math_max          = math.max
 local math_min          = math.min
+local string_byte       = string.byte
+local string_char       = string.char
+local string_format     = string.format
+local string_lower      = string.lower
 local string_upper      = string.upper
+local table_concat      = table.concat
 local GetCursorPosition = GetCursorPosition
 
 UI.V_SPACING = 16
@@ -475,43 +481,1309 @@ function UI.OpenCategory(categoryID)
 end
 
 -- ============================================================
--- Serialization (LibSerialize + LibDeflate, optional)
+-- Serialization (LibSerialize + LibDeflate, optional, bounded)
 -- ============================================================
-local function GetSerializers()
+UI.MAX_EXPORT_LENGTH       = 1048576
+UI.MAX_DECOMPRESSED_LENGTH = 1048576
+UI.MAX_DESERIALIZE_READS   = 20000
+
+-- Streaming-bounded RFC 1951 raw DEFLATE inflater (pure Lua 5.1, zero bitlib dependency).
+-- Enforces maxOutputSize DURING inflation on all 3 block types (stored, fixed Huffman, dynamic
+-- Huffman) so all 5 addons abort zip-bomb payloads mid-stream even when stock LibDeflate is the
+-- only library loaded. Returns (decompressed, 0) on success, or (nil, -18) when capped.
+local INFLATE_POW2 = {}
+do
+    local p = 1
+    for i = 0, 31 do
+        INFLATE_POW2[i] = p
+        p = p * 2
+    end
+end
+
+local INFLATE_BYTE_CHAR = {}
+for i = 0, 255 do
+    INFLATE_BYTE_CHAR[i] = string_char(i)
+end
+
+local INFLATE_LEN_BASE = {
+    [0] = 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+}
+local INFLATE_LEN_EXTRA = {
+    [0] = 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+}
+local INFLATE_DIST_BASE = {
+    [0] = 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+}
+local INFLATE_DIST_EXTRA = {
+    [0] = 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+}
+local INFLATE_CL_ORDER = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 }
+
+local function BuildHuffmanTree(bitlens, maxSym)
+    local blCount = {}
+    local maxLen = 0
+    for sym = 0, maxSym do
+        local l = bitlens[sym] or 0
+        if l < 0 or l > 15 then return nil end
+        if l > 0 then
+            blCount[l] = (blCount[l] or 0) + 1
+            if l > maxLen then maxLen = l end
+        end
+    end
+    if maxLen == 0 then return nil end
+    local left = 1
+    for l = 1, maxLen do
+        left = left * 2 - (blCount[l] or 0)
+        if left < 0 then return nil end
+    end
+    local nextCode = {}
+    local symByLen = {}
+    local code = 0
+    for l = 1, maxLen do
+        code = (code + (blCount[l - 1] or 0)) * 2
+        nextCode[l] = code
+        symByLen[l] = {}
+    end
+    for sym = 0, maxSym do
+        local l = bitlens[sym] or 0
+        if l > 0 then
+            local c = nextCode[l]
+            symByLen[l][c] = sym
+            nextCode[l] = c + 1
+        end
+    end
+    return { maxLen = maxLen, symByLen = symByLen }
+end
+
+local FIXED_LIT_TREE, FIXED_DIST_TREE
+local function GetFixedHuffmanTrees()
+    if not FIXED_LIT_TREE then
+        local litLens = {}
+        for i = 0, 143 do litLens[i] = 8 end
+        for i = 144, 255 do litLens[i] = 9 end
+        for i = 256, 279 do litLens[i] = 7 end
+        for i = 280, 287 do litLens[i] = 8 end
+        FIXED_LIT_TREE = BuildHuffmanTree(litLens, 287)
+
+        local distLens = {}
+        for i = 0, 31 do distLens[i] = 5 end
+        FIXED_DIST_TREE = BuildHuffmanTree(distLens, 31)
+    end
+    return FIXED_LIT_TREE, FIXED_DIST_TREE
+end
+
+local function InflateRawWithLimit(str, maxOutputSize)
+    if type(str) ~= "string" then return nil, -1 end
+    if maxOutputSize ~= nil and (type(maxOutputSize) ~= "number" or maxOutputSize < 0) then
+        return nil, -1
+    end
+    local len = #str
+    local pos = 1
+    local bitBuf = 0
+    local bitCount = 0
+
+    local function ReadBits(n)
+        if n == 0 then return 0 end
+        while bitCount < n do
+            if pos > len then return nil end
+            bitBuf = bitBuf + string_byte(str, pos) * INFLATE_POW2[bitCount]
+            pos = pos + 1
+            bitCount = bitCount + 8
+        end
+        local div = INFLATE_POW2[n]
+        local val = bitBuf % div
+        bitBuf = math_floor(bitBuf / div)
+        bitCount = bitCount - n
+        return val
+    end
+
+    local function ReadBit()
+        if bitCount == 0 then
+            if pos > len then return nil end
+            bitBuf = string_byte(str, pos)
+            pos = pos + 1
+            bitCount = 8
+        end
+        local bit = bitBuf % 2
+        bitBuf = (bitBuf - bit) * 0.5
+        bitCount = bitCount - 1
+        return bit
+    end
+
+    local function DecodeSymbol(tree)
+        local code = 0
+        local symByLen = tree.symByLen
+        for l = 1, tree.maxLen do
+            local b = ReadBit()
+            if not b then return nil end
+            code = code * 2 + b
+            local sym = symByLen[l][code]
+            if sym ~= nil then return sym end
+        end
+        return nil
+    end
+
+    local out = {}
+    local outputSize = 0
+    local bfinal = 0
+
+    while bfinal == 0 do
+        bfinal = ReadBit()
+        if not bfinal then return nil, -2 end
+        local btype = ReadBits(2)
+        if not btype then return nil, -2 end
+
+        if btype == 0 then
+            -- Stored (uncompressed) block
+            local rem = bitCount % 8
+            if rem > 0 then
+                bitBuf = math_floor(bitBuf / INFLATE_POW2[rem])
+                bitCount = bitCount - rem
+            end
+            local bufferedBytes = math_floor(bitCount / 8)
+            pos = pos - bufferedBytes
+            bitBuf = 0
+            bitCount = 0
+            if pos + 3 > len then return nil, -2 end
+            local b0, b1, b2, b3 = string_byte(str, pos, pos + 3)
+            pos = pos + 4
+            local blockLen = b0 + b1 * 256
+            local nlen = b2 + b3 * 256
+            if blockLen + nlen ~= 65535 then return nil, -4 end
+            if maxOutputSize and outputSize + blockLen > maxOutputSize then
+                return nil, -18
+            end
+            if pos + blockLen - 1 > len then return nil, -2 end
+            for i = pos, pos + blockLen - 1 do
+                outputSize = outputSize + 1
+                out[outputSize] = INFLATE_BYTE_CHAR[string_byte(str, i)]
+            end
+            pos = pos + blockLen
+        elseif btype == 1 or btype == 2 then
+            local litTree, distTree
+            if btype == 1 then
+                litTree, distTree = GetFixedHuffmanTrees()
+            else
+                local hlit = ReadBits(5)
+                local hdist = ReadBits(5)
+                local hclen = ReadBits(4)
+                if not (hlit and hdist and hclen) then return nil, -2 end
+                hlit = hlit + 257
+                hdist = hdist + 1
+                hclen = hclen + 4
+                if hlit > 286 or hdist > 32 then return nil, -6 end
+
+                local clLens = {}
+                for i = 1, hclen do
+                    local v = ReadBits(3)
+                    if not v then return nil, -2 end
+                    clLens[INFLATE_CL_ORDER[i]] = v
+                end
+                local clTree = BuildHuffmanTree(clLens, 18)
+                if not clTree then return nil, -7 end
+
+                local total = hlit + hdist
+                local allLens = {}
+                local idx = 0
+                while idx < total do
+                    local sym = DecodeSymbol(clTree)
+                    if not sym then return nil, -8 end
+                    if sym < 16 then
+                        allLens[idx] = sym
+                        idx = idx + 1
+                    elseif sym == 16 then
+                        if idx == 0 then return nil, -8 end
+                        local extra = ReadBits(2)
+                        if not extra then return nil, -2 end
+                        local rep = extra + 3
+                        if idx + rep > total then return nil, -8 end
+                        local prev = allLens[idx - 1]
+                        for _ = 1, rep do
+                            allLens[idx] = prev
+                            idx = idx + 1
+                        end
+                    elseif sym == 17 then
+                        local extra = ReadBits(3)
+                        if not extra then return nil, -2 end
+                        local rep = extra + 3
+                        if idx + rep > total then return nil, -8 end
+                        for _ = 1, rep do
+                            allLens[idx] = 0
+                            idx = idx + 1
+                        end
+                    elseif sym == 18 then
+                        local extra = ReadBits(7)
+                        if not extra then return nil, -2 end
+                        local rep = extra + 11
+                        if idx + rep > total then return nil, -8 end
+                        for _ = 1, rep do
+                            allLens[idx] = 0
+                            idx = idx + 1
+                        end
+                    else
+                        return nil, -8
+                    end
+                end
+
+                if (allLens[256] or 0) == 0 then return nil, -9 end
+                local litLens = {}
+                for i = 0, hlit - 1 do litLens[i] = allLens[i] end
+                litTree = BuildHuffmanTree(litLens, hlit - 1)
+                if not litTree then return nil, -9 end
+
+                local distLens = {}
+                local hasDist = false
+                for i = 0, hdist - 1 do
+                    local dl = allLens[hlit + i] or 0
+                    distLens[i] = dl
+                    if dl > 0 then hasDist = true end
+                end
+                if hasDist then
+                    distTree = BuildHuffmanTree(distLens, hdist - 1)
+                    if not distTree then return nil, -9 end
+                end
+            end
+
+            while true do
+                local sym = DecodeSymbol(litTree)
+                if not sym then return nil, -10 end
+                if sym < 256 then
+                    if maxOutputSize and outputSize + 1 > maxOutputSize then
+                        return nil, -18
+                    end
+                    outputSize = outputSize + 1
+                    out[outputSize] = INFLATE_BYTE_CHAR[sym]
+                elseif sym == 256 then
+                    break
+                elseif sym <= 285 then
+                    local lenIdx = sym - 257
+                    local matchLen = INFLATE_LEN_BASE[lenIdx]
+                    local lenExtra = INFLATE_LEN_EXTRA[lenIdx]
+                    if lenExtra > 0 then
+                        local eb = ReadBits(lenExtra)
+                        if not eb then return nil, -2 end
+                        matchLen = matchLen + eb
+                    end
+                    if not distTree then return nil, -10 end
+                    local distSym = DecodeSymbol(distTree)
+                    if not distSym or distSym > 29 then return nil, -10 end
+                    local distance = INFLATE_DIST_BASE[distSym]
+                    local distExtra = INFLATE_DIST_EXTRA[distSym]
+                    if distExtra > 0 then
+                        local db = ReadBits(distExtra)
+                        if not db then return nil, -2 end
+                        distance = distance + db
+                    end
+                    if distance > outputSize then return nil, -11 end
+                    if maxOutputSize and outputSize + matchLen > maxOutputSize then
+                        return nil, -18
+                    end
+                    for _ = 1, matchLen do
+                        outputSize = outputSize + 1
+                        out[outputSize] = out[outputSize - distance]
+                    end
+                else
+                    return nil, -10
+                end
+            end
+        else
+            return nil, -3
+        end
+    end
+
+    return table_concat(out), 0
+end
+
+local function GetSerializers(opts)
     if not LibStub then return nil end
     local ser = LibStub:GetLibrary("LibSerialize", true)
-    local def = LibStub:GetLibrary("LibDeflate", true)
+    if not ser then return nil end
+    local def
+    if type(opts) == "table" and type(opts.deflateLib) == "string" then
+        def = LibStub:GetLibrary(opts.deflateLib, true)
+    end
+    if not def then
+        local bounded = LibStub:GetLibrary("LibDeflate-NemUISwap", true)
+        if bounded and bounded.DecompressDeflateWithLimit then
+            def = bounded
+        else
+            def = LibStub:GetLibrary("LibDeflate", true)
+        end
+    end
     if ser and def then return ser, def end
     return nil
+end
+
+function UI.DecompressDeflateWithLimit(compressed, maxOutputSize, opts)
+    if type(compressed) ~= "string" then return nil, -1 end
+    local limit = maxOutputSize
+    if limit == nil then limit = UI.MAX_DECOMPRESSED_LENGTH end
+    local _, def = GetSerializers(opts)
+    if def and def.DecompressDeflateWithLimit and limit and limit > 0 then
+        local ok, out, status = pcall(def.DecompressDeflateWithLimit, def, compressed, limit)
+        if not ok then return nil, -1 end
+        return out, status
+    end
+    local ok, out, status = pcall(InflateRawWithLimit, compressed, limit)
+    if not ok then return nil, -1 end
+    return out, status
 end
 
 function UI.HasSerializer()
     return GetSerializers() ~= nil
 end
 
-function UI.Encode(tbl)
-    local ser, def = GetSerializers()
-    if not ser then return nil end
+function UI.Encode(tbl, opts)
+    if type(tbl) ~= "table" then return nil, "invalid_table" end
+    local ser, def = GetSerializers(opts)
+    if not ser then return nil, "nolibs" end
+    opts = type(opts) == "table" and opts or nil
+    local maxSerialized = (opts and opts.maxSerializedLength ~= nil)
+        and opts.maxSerializedLength or UI.MAX_DECOMPRESSED_LENGTH
+    local maxEncoded = (opts and opts.maxEncodedLength ~= nil)
+        and opts.maxEncodedLength or UI.MAX_EXPORT_LENGTH
+    local level = (opts and opts.level) or 9
+
     local ok, serialized = pcall(ser.Serialize, ser, tbl)
-    if not ok or not serialized then return nil end
-    local compressed = def:CompressDeflate(serialized, { level = 9 })
-    if not compressed then return nil end
-    return def:EncodeForPrint(compressed)
+    if not ok or type(serialized) ~= "string" then return nil, "serialize" end
+    if maxSerialized and maxSerialized > 0 and #serialized > maxSerialized then
+        return nil, "export is too large"
+    end
+
+    local okComp, compressed = pcall(def.CompressDeflate, def, serialized, { level = level })
+    if not okComp or not compressed then return nil, "compress" end
+
+    local okEnc, encoded = pcall(def.EncodeForPrint, def, compressed)
+    if not okEnc or type(encoded) ~= "string" then return nil, "encode" end
+    if maxEncoded and maxEncoded > 0 and #encoded > maxEncoded then
+        return nil, "export is too large"
+    end
+    return encoded
 end
 
-function UI.Decode(str)
-    local ser, def = GetSerializers()
+function UI.Decode(str, opts)
+    local ser, def = GetSerializers(opts)
     if not ser then return nil, "nolibs" end
     if type(str) ~= "string" then return nil, "empty" end
-    str = str:gsub("%s", "")
-    if str == "" then return nil, "empty" end
-    local compressed = def:DecodeForPrint(str)
-    if not compressed then return nil, "decode" end
-    local serialized = def:DecompressDeflate(compressed)
-    if not serialized then return nil, "decompress" end
-    local ok, result = ser:Deserialize(serialized)
-    if not ok or type(result) ~= "table" then return nil, "deserialize" end
+    opts = type(opts) == "table" and opts or nil
+    local maxEncoded = (opts and opts.maxEncodedLength ~= nil)
+        and opts.maxEncodedLength or UI.MAX_EXPORT_LENGTH
+    local maxDecompressed = (opts and opts.maxDecompressedLength ~= nil)
+        and opts.maxDecompressedLength or UI.MAX_DECOMPRESSED_LENGTH
+    local maxReads = (opts and opts.maxDeserializeReads ~= nil)
+        and opts.maxDeserializeReads or UI.MAX_DESERIALIZE_READS
+
+    if maxEncoded and maxEncoded > 0 and #str > maxEncoded then
+        return nil, "export is too large"
+    end
+    local printable = str:gsub("%s", "")
+    if printable == "" then return nil, "empty" end
+    if maxEncoded and maxEncoded > 0 and #printable > maxEncoded then
+        return nil, "export is too large"
+    end
+
+    local okDec, compressed = pcall(def.DecodeForPrint, def, printable)
+    if not okDec or not compressed then return nil, "decode" end
+
+    local serialized
+    if maxDecompressed and maxDecompressed > 0 then
+        local inflated, out, status
+        if def.DecompressDeflateWithLimit then
+            inflated, out, status = pcall(
+                def.DecompressDeflateWithLimit, def, compressed, maxDecompressed)
+        else
+            inflated, out, status = pcall(InflateRawWithLimit, compressed, maxDecompressed)
+        end
+        if not inflated then return nil, "decompress" end
+        if not out then
+            return nil, status == -18 and "decompressed export is too large" or "decompress"
+        end
+        serialized = out
+    else
+        local inflated, out = pcall(def.DecompressDeflate, def, compressed)
+        if not inflated or type(out) ~= "string" then return nil, "decompress" end
+        serialized = out
+    end
+
+    if ser.DeserializeAsync and maxReads and maxReads > 0 then
+        local reads = 0
+        local function CheckReadBudget()
+            reads = reads + 1
+            if reads > maxReads then error("deserialize object budget exceeded") end
+            return false
+        end
+        local created, handler = pcall(ser.DeserializeAsync, ser, serialized, {
+            async = true,
+            yieldCheck = CheckReadBudget,
+        })
+        if not created or type(handler) ~= "function" then return nil, "deserialize" end
+        local executed, done, ok, result = pcall(handler)
+        if not executed or not done then return nil, "deserialize" end
+        if not ok then
+            local reason = tostring(result)
+            return nil, reason:find("object budget exceeded", 1, true)
+                and "export contains too many values" or "deserialize"
+        end
+        if type(result) ~= "table" then return nil, "deserialize" end
+        return result
+    end
+
+    local called, ok, result = pcall(ser.Deserialize, ser, serialized)
+    if not called or not ok or type(result) ~= "table" then return nil, "deserialize" end
     return result
+end
+
+-- ============================================================
+-- SW1 / SW2: Pure C++ AnimationGroup Breathing, Transitions & Chrome SFX
+-- ============================================================
+UI.PRIO_LOW      = 1
+UI.PRIO_NORMAL   = 2
+UI.PRIO_HIGH     = 3
+UI.PRIO_CRITICAL = 4
+
+UI.ANIM_RISE_DURATION     = 0.12
+UI.ANIM_DISSOLVE_DURATION = 0.14
+
+UI.BREATH_TIERS = {
+    [4] = { id = 4, name = "CRITICAL", toAlpha = 0.38, duration = 0.38 },
+    [3] = { id = 3, name = "HIGH",     toAlpha = 0.50, duration = 0.48 },
+    [2] = { id = 2, name = "NORMAL",   toAlpha = 0.64, duration = 0.60 },
+    [1] = { id = 1, name = "LOW",      toAlpha = 0.80, duration = 0.80 },
+}
+
+local BREATH_TIER_BY_NAME = {
+    CRITICAL = 4,
+    CRIT     = 4,
+    HIGH     = 3,
+    NORMAL   = 2,
+    NORM     = 2,
+    LOW      = 1,
+}
+
+local function NormalizeBreathTier(tier)
+    if type(tier) == "number" then
+        local n = math_floor(tier + 0.5)
+        if n < 1 then return 1 end
+        if n > 4 then return 4 end
+        return n
+    end
+    if type(tier) == "string" then
+        return BREATH_TIER_BY_NAME[string_upper(tier)] or 2
+    end
+    return 2
+end
+
+local function NormalizeFlashStyle(flashStyle, enabled)
+    if enabled == false or flashStyle == false then return "static" end
+    if type(flashStyle) == "string" then
+        local s = string_lower(flashStyle)
+        if s == "static" or s == "fade" or s == "pulse" then return s end
+    end
+    return "pulse"
+end
+
+function UI.ResolveBreathSpec(tier, flashStyle, enabled)
+    local tierId = NormalizeBreathTier(tier)
+    local base = UI.BREATH_TIERS[tierId]
+    local style = NormalizeFlashStyle(flashStyle, enabled)
+    if style == "static" then
+        return {
+            tier       = tierId,
+            name       = base.name,
+            flashStyle = "static",
+            enabled    = false,
+            fromAlpha  = 1.0,
+            toAlpha    = 1.0,
+            duration   = 0,
+            smoothing  = "NONE",
+        }
+    end
+    if style == "fade" then
+        return {
+            tier       = tierId,
+            name       = base.name,
+            flashStyle = "fade",
+            enabled    = true,
+            fromAlpha  = 1.0,
+            toAlpha    = 1.0 - (1.0 - base.toAlpha) * 0.5,
+            duration   = base.duration * 1.35,
+            smoothing  = "IN_OUT",
+        }
+    end
+    return {
+        tier       = tierId,
+        name       = base.name,
+        flashStyle = "pulse",
+        enabled    = true,
+        fromAlpha  = 1.0,
+        toAlpha    = base.toAlpha,
+        duration   = base.duration,
+        smoothing  = "IN_OUT",
+    }
+end
+
+local function SetAnimSmoothing(anim, mode)
+    if anim and anim.SetSmoothing then
+        anim:SetSmoothing(mode)
+    end
+end
+
+local function EnsureRiseAnim(frame)
+    if not frame or not frame.CreateAnimationGroup then return nil, nil end
+    local ag = rawget(frame, "_nemRiseAG")
+    local alpha = rawget(frame, "_nemRiseAlpha")
+    if ag and alpha then return ag, alpha end
+    ag = frame:CreateAnimationGroup()
+    if not ag or not ag.CreateAnimation then return nil, nil end
+    alpha = ag:CreateAnimation("Alpha")
+    if not alpha then return nil, nil end
+    if alpha.SetOrder then alpha:SetOrder(1) end
+    SetAnimSmoothing(alpha, "OUT")
+    frame._nemRiseAG = ag
+    frame._nemRiseAlpha = alpha
+    return ag, alpha
+end
+
+local function EnsureDissolveAnim(frame)
+    if not frame or not frame.CreateAnimationGroup then return nil, nil end
+    local ag = rawget(frame, "_nemDissolveAG")
+    local alpha = rawget(frame, "_nemDissolveAlpha")
+    if ag and alpha then return ag, alpha end
+    ag = frame:CreateAnimationGroup()
+    if not ag or not ag.CreateAnimation then return nil, nil end
+    alpha = ag:CreateAnimation("Alpha")
+    if not alpha then return nil, nil end
+    if alpha.SetOrder then alpha:SetOrder(1) end
+    SetAnimSmoothing(alpha, "IN")
+    frame._nemDissolveAG = ag
+    frame._nemDissolveAlpha = alpha
+    return ag, alpha
+end
+
+function UI.IsFrameDissolving(frame)
+    return (type(frame) == "table" and rawget(frame, "_nemDissolving")) and true or false
+end
+
+function UI.RiseFrame(frame, opts)
+    if not frame then return false end
+    opts = type(opts) == "table" and opts or {}
+    local targetAlpha = opts.toAlpha or 1.0
+    local fromAlpha   = opts.fromAlpha or 0.0
+    local duration    = opts.duration or UI.ANIM_RISE_DURATION
+    local smoothing   = opts.smoothing or "OUT"
+
+    local wasShown = frame.IsShown and frame:IsShown() or false
+    local wasDissolving = rawget(frame, "_nemDissolving") and true or false
+    local gen = (rawget(frame, "_nemFadeGen") or 0) + 1
+    frame._nemFadeGen = gen
+
+    local dissolveAG = rawget(frame, "_nemDissolveAG")
+    if dissolveAG and dissolveAG.Stop then
+        if not dissolveAG.IsPlaying or dissolveAG:IsPlaying() then
+            dissolveAG:Stop()
+        end
+    end
+    frame._nemDissolving = false
+
+    if opts.immediate then
+        local riseAG = rawget(frame, "_nemRiseAG")
+        if riseAG and riseAG.Stop then riseAG:Stop() end
+        if frame.SetAlpha then frame:SetAlpha(targetAlpha) end
+        if frame.Show then frame:Show() end
+        if opts.onFinished then opts.onFinished(frame) end
+        return true
+    end
+
+    if wasShown and not wasDissolving and not opts.force then
+        local riseAG = rawget(frame, "_nemRiseAG")
+        if not (riseAG and riseAG.IsPlaying and riseAG:IsPlaying()) then
+            if frame.SetAlpha then frame:SetAlpha(targetAlpha) end
+        end
+        return true
+    end
+
+    local riseAG, riseAlpha = EnsureRiseAnim(frame)
+    if frame.SetAlpha then frame:SetAlpha(targetAlpha) end
+    if frame.Show then frame:Show() end
+
+    if riseAG and riseAlpha then
+        if riseAG.IsPlaying and riseAG:IsPlaying() and riseAG.Stop then
+            riseAG:Stop()
+        end
+        if riseAlpha.SetFromAlpha then riseAlpha:SetFromAlpha(fromAlpha) end
+        if riseAlpha.SetToAlpha then riseAlpha:SetToAlpha(targetAlpha) end
+        if riseAlpha.SetDuration then riseAlpha:SetDuration(duration) end
+        SetAnimSmoothing(riseAlpha, smoothing)
+        if riseAG.SetScript then
+            riseAG:SetScript("OnFinished", function()
+                if rawget(frame, "_nemFadeGen") ~= gen then return end
+                if frame.SetAlpha then frame:SetAlpha(targetAlpha) end
+                if opts.onFinished then opts.onFinished(frame) end
+            end)
+        end
+        if riseAG.Play then riseAG:Play() end
+        if not (riseAG.IsPlaying and riseAG:IsPlaying()) then
+            if opts.onFinished then opts.onFinished(frame) end
+        end
+    elseif opts.onFinished then
+        opts.onFinished(frame)
+    end
+    return true
+end
+
+function UI.DissolveFrame(frame, opts)
+    if not frame then return false end
+    opts = type(opts) == "table" and opts or {}
+    local duration   = opts.duration or UI.ANIM_DISSOLVE_DURATION
+    local smoothing  = opts.smoothing or "IN"
+    local resetAlpha = opts.resetAlpha or 1.0
+
+    local wasShown = frame.IsShown and frame:IsShown() or false
+    local gen = (rawget(frame, "_nemFadeGen") or 0) + 1
+    frame._nemFadeGen = gen
+
+    local riseAG = rawget(frame, "_nemRiseAG")
+    if riseAG and riseAG.Stop then
+        if not riseAG.IsPlaying or riseAG:IsPlaying() then
+            riseAG:Stop()
+        end
+    end
+
+    if not wasShown then
+        frame._nemDissolving = false
+        return false
+    end
+
+    if opts.immediate then
+        local dissolveAG = rawget(frame, "_nemDissolveAG")
+        if dissolveAG and dissolveAG.Stop then dissolveAG:Stop() end
+        frame._nemDissolving = false
+        if frame.Hide then frame:Hide() end
+        if frame.SetAlpha then frame:SetAlpha(resetAlpha) end
+        if opts.onFinished then opts.onFinished(frame) end
+        return true
+    end
+
+    local dissolveAG, dissolveAlpha = EnsureDissolveAnim(frame)
+    local startAlpha = opts.fromAlpha
+    if startAlpha == nil then
+        startAlpha = (frame.GetAlpha and frame:GetAlpha()) or 1.0
+    end
+    frame._nemDissolving = true
+
+    if dissolveAG and dissolveAlpha then
+        if dissolveAG.IsPlaying and dissolveAG:IsPlaying() and dissolveAG.Stop then
+            dissolveAG:Stop()
+        end
+        if dissolveAlpha.SetFromAlpha then dissolveAlpha:SetFromAlpha(startAlpha) end
+        if dissolveAlpha.SetToAlpha then dissolveAlpha:SetToAlpha(0) end
+        if dissolveAlpha.SetDuration then dissolveAlpha:SetDuration(duration) end
+        SetAnimSmoothing(dissolveAlpha, smoothing)
+        if dissolveAG.SetScript then
+            dissolveAG:SetScript("OnFinished", function()
+                if rawget(frame, "_nemFadeGen") ~= gen then return end
+                frame._nemDissolving = false
+                if frame.Hide then frame:Hide() end
+                if frame.SetAlpha then frame:SetAlpha(resetAlpha) end
+                if opts.onFinished then opts.onFinished(frame) end
+            end)
+        end
+        if dissolveAG.Play then dissolveAG:Play() end
+        if not (dissolveAG.IsPlaying and dissolveAG:IsPlaying()) then
+            if rawget(frame, "_nemFadeGen") == gen then
+                frame._nemDissolving = false
+                if frame.Hide then frame:Hide() end
+                if frame.SetAlpha then frame:SetAlpha(resetAlpha) end
+                if opts.onFinished then opts.onFinished(frame) end
+            end
+        end
+    else
+        frame._nemDissolving = false
+        if frame.Hide then frame:Hide() end
+        if frame.SetAlpha then frame:SetAlpha(resetAlpha) end
+        if opts.onFinished then opts.onFinished(frame) end
+    end
+    return true
+end
+
+local function ConfigureBreathAG(entry, spec, shouldPlay)
+    local ag, a1, a2 = entry.ag, entry.a1, entry.a2
+    entry.spec = spec
+
+    if not spec.enabled or not shouldPlay then
+        if ag and ag.IsPlaying and ag:IsPlaying() and ag.Stop then
+            ag:Stop()
+        elseif ag and ag.Stop and not spec.enabled then
+            ag:Stop()
+        end
+        if entry.frame and entry.frame.SetAlpha then
+            entry.frame:SetAlpha(1.0)
+        end
+        return
+    end
+
+    if not (ag and a1 and a2) then return end
+    local prev = entry.appliedSpec
+    local changed = (not prev)
+        or (prev.enabled ~= spec.enabled)
+        or (prev.toAlpha ~= spec.toAlpha)
+        or (prev.duration ~= spec.duration)
+        or (prev.smoothing ~= spec.smoothing)
+    local playing = ag.IsPlaying and ag:IsPlaying() or false
+    if changed then
+        if playing and ag.Stop then ag:Stop() end
+        if a1.SetFromAlpha then a1:SetFromAlpha(spec.fromAlpha) end
+        if a1.SetToAlpha then a1:SetToAlpha(spec.toAlpha) end
+        if a1.SetDuration then a1:SetDuration(spec.duration) end
+        SetAnimSmoothing(a1, spec.smoothing)
+        if a2.SetFromAlpha then a2:SetFromAlpha(spec.toAlpha) end
+        if a2.SetToAlpha then a2:SetToAlpha(spec.fromAlpha) end
+        if a2.SetDuration then a2:SetDuration(spec.duration) end
+        SetAnimSmoothing(a2, spec.smoothing)
+        entry.appliedSpec = spec
+        if ag.Play then ag:Play() end
+    elseif not playing then
+        if ag.Play then ag:Play() end
+    end
+end
+
+function UI.ApplyBreathingAnimation(frame, tier, flashStyle, enabled, autoPlay)
+    local spec = UI.ResolveBreathSpec(tier, flashStyle, enabled)
+    if not frame then return spec, nil end
+    local entry = rawget(frame, "_nemBreathEntry")
+    if not entry and frame.CreateAnimationGroup then
+        local ag = frame:CreateAnimationGroup()
+        if ag and ag.CreateAnimation then
+            if ag.SetLooping then ag:SetLooping("REPEAT") end
+            local a1 = ag:CreateAnimation("Alpha")
+            local a2 = ag:CreateAnimation("Alpha")
+            if a1 and a1.SetOrder then a1:SetOrder(1) end
+            if a2 and a2.SetOrder then a2:SetOrder(2) end
+            entry = { frame = frame, ag = ag, a1 = a1, a2 = a2, spec = nil }
+            frame._nemBreathEntry = entry
+        end
+    end
+    if entry then
+        ConfigureBreathAG(entry, spec, autoPlay ~= false)
+        return spec, entry.ag
+    end
+    if frame.SetAlpha then frame:SetAlpha(1.0) end
+    return spec, nil
+end
+
+function UI.CreateBreathingTierGroup(parent, opts)
+    opts = type(opts) == "table" and opts or {}
+    local currentStyle = NormalizeFlashStyle(opts.flashStyle, opts.enabled)
+    local groupEnabled = (currentStyle ~= "static") and (opts.enabled ~= false)
+    local activeMask = { [1] = true, [2] = true, [3] = true, [4] = true }
+    local groupPlaying = (opts.autoPlay ~= false)
+
+    local tiers = {}
+    for tierId = 1, 4 do
+        local tf = CreateFrame("Frame", nil, parent)
+        if tf.SetAllPoints and parent then tf:SetAllPoints(parent) end
+        local ag, a1, a2
+        if tf.CreateAnimationGroup then
+            ag = tf:CreateAnimationGroup()
+            if ag and ag.CreateAnimation then
+                if ag.SetLooping then ag:SetLooping("REPEAT") end
+                a1 = ag:CreateAnimation("Alpha")
+                a2 = ag:CreateAnimation("Alpha")
+                if a1 and a1.SetOrder then a1:SetOrder(1) end
+                if a2 and a2.SetOrder then a2:SetOrder(2) end
+            end
+        end
+        local entry = {
+            id    = tierId,
+            name  = UI.BREATH_TIERS[tierId].name,
+            frame = tf,
+            ag    = ag,
+            a1    = a1,
+            a2    = a2,
+            spec  = nil,
+        }
+        tiers[tierId] = entry
+        ConfigureBreathAG(entry, UI.ResolveBreathSpec(tierId, currentStyle, groupEnabled),
+            groupPlaying and groupEnabled and activeMask[tierId])
+    end
+
+    local group = {
+        parent = parent,
+        tiers  = tiers,
+    }
+
+    function group:GetTierFrame(tier)
+        local id = NormalizeBreathTier(tier)
+        return tiers[id].frame
+    end
+
+    function group:GetSpec(tier)
+        local id = NormalizeBreathTier(tier)
+        return tiers[id].spec or UI.ResolveBreathSpec(id, currentStyle, groupEnabled)
+    end
+
+    function group:GetFlashStyle()
+        return currentStyle
+    end
+
+    function group:AttachRow(row, tier)
+        local id = NormalizeBreathTier(tier)
+        local tf = tiers[id].frame
+        if row and row.SetParent and (not row.GetParent or row:GetParent() ~= tf) then
+            row:SetParent(tf)
+        end
+        if row then row._nemBreathTier = id end
+        return tf
+    end
+
+    function group:Configure(flashStyle, enabled)
+        currentStyle = NormalizeFlashStyle(flashStyle, enabled)
+        groupEnabled = (currentStyle ~= "static") and (enabled ~= false)
+        for tierId = 1, 4 do
+            local spec = UI.ResolveBreathSpec(tierId, currentStyle, groupEnabled)
+            ConfigureBreathAG(tiers[tierId], spec, groupPlaying and groupEnabled and activeMask[tierId])
+        end
+    end
+    group.SetFlashStyle = group.Configure
+
+    function group:SyncActiveTiers(tierMap)
+        for tierId = 1, 4 do
+            local active = tierMap and (tierMap[tierId] or tierMap[UI.BREATH_TIERS[tierId].name]) and true or false
+            activeMask[tierId] = active
+            local spec = UI.ResolveBreathSpec(tierId, currentStyle, groupEnabled)
+            ConfigureBreathAG(tiers[tierId], spec, groupPlaying and groupEnabled and active)
+        end
+    end
+
+    function group:Play(tier)
+        groupPlaying = true
+        if tier ~= nil then
+            local id = NormalizeBreathTier(tier)
+            activeMask[id] = true
+            local spec = UI.ResolveBreathSpec(id, currentStyle, groupEnabled)
+            ConfigureBreathAG(tiers[id], spec, groupEnabled)
+            return
+        end
+        for tierId = 1, 4 do
+            local spec = UI.ResolveBreathSpec(tierId, currentStyle, groupEnabled)
+            ConfigureBreathAG(tiers[tierId], spec, groupEnabled and activeMask[tierId])
+        end
+    end
+
+    function group:Stop(tier)
+        if tier ~= nil then
+            local id = NormalizeBreathTier(tier)
+            activeMask[id] = false
+            local spec = UI.ResolveBreathSpec(id, currentStyle, groupEnabled)
+            ConfigureBreathAG(tiers[id], spec, false)
+            return
+        end
+        groupPlaying = false
+        for tierId = 1, 4 do
+            local spec = UI.ResolveBreathSpec(tierId, currentStyle, groupEnabled)
+            ConfigureBreathAG(tiers[tierId], spec, false)
+        end
+    end
+
+    return group
+end
+
+function UI.PlayChromeSound(kitKey)
+    if type(kitKey) ~= "string" and type(kitKey) ~= "number" then return false end
+    local playFn = rawget(_G, "PlaySound")
+    if type(playFn) ~= "function" then return false end
+    local soundID = kitKey
+    if type(kitKey) == "string" then
+        local sk = rawget(_G, "SOUNDKIT")
+        if type(sk) ~= "table" then return false end
+        soundID = sk[kitKey]
+    end
+    if not soundID then return false end
+    local ok = pcall(playFn, soundID, "SFX")
+    return ok and true or false
+end
+
+-- ============================================================
+-- SW3: Shared Live Class Color & Machined Mover Reticle
+-- ============================================================
+local MOVER_FALLBACK_ACCENT = { 1.0, 0.4157, 0.0 } -- #FF6A00
+
+function UI.GetPlayerClassColor(fallback)
+    local fb = type(fallback) == "table" and fallback or MOVER_FALLBACK_ACCENT
+    local unitClassFn = rawget(_G, "UnitClass")
+    local classColorAPI = rawget(_G, "C_ClassColor")
+    local isSecret = rawget(_G, "issecretvalue")
+    if type(unitClassFn) == "function" and type(classColorAPI) == "table"
+        and type(classColorAPI.GetClassColor) == "function" then
+        local okClass, _, classFile = pcall(unitClassFn, "player")
+        if okClass then
+            local secretClass = type(isSecret) == "function" and isSecret(classFile)
+            if not secretClass and type(classFile) == "string" and classFile ~= "" then
+                local okCol, color = pcall(classColorAPI.GetClassColor, classFile)
+                local secretObj = type(isSecret) == "function" and isSecret(color)
+                if okCol and not secretObj and type(color) == "table" then
+                    local cr, cg, cb = color.r, color.g, color.b
+                    local secretColor = type(isSecret) == "function"
+                        and (isSecret(cr) or isSecret(cg) or isSecret(cb))
+                    if not secretColor and type(cr) == "number" and type(cg) == "number" and type(cb) == "number" then
+                        return Clamp(cr, 0, 1), Clamp(cg, 0, 1), Clamp(cb, 0, 1)
+                    end
+                end
+            end
+        end
+    end
+    return fb[1] or fb.r or 1.0, fb[2] or fb.g or 0.4157, fb[3] or fb.b or 0.0
+end
+
+function UI.CreateMoverFrame(parent, opts)
+    opts = type(opts) == "table" and opts or {}
+    local target = opts.target or parent
+    local frameParent = opts.frameParent or parent or UIParent
+    local snapThreshold = opts.snapThreshold or 3
+    local minHeight = opts.minHeight or 44
+
+    local mover = CreateFrame("Frame", opts.name, frameParent,
+        BackdropTemplateMixin and "BackdropTemplate" or nil)
+    if mover.SetIgnoreParentAlpha then mover:SetIgnoreParentAlpha(true) end
+    if opts.width and opts.height then
+        mover:SetSize(opts.width, opts.height)
+        if target and target ~= UIParent and not opts.noAutoAnchor then
+            mover:SetPoint("CENTER", target, "CENTER", 0, 0)
+        end
+    elseif target and target ~= UIParent then
+        mover:SetAllPoints(target)
+    else
+        mover:SetSize(opts.width or 420, opts.height or 80)
+        mover:SetPoint("CENTER", UIParent, "CENTER", 0, opts.defaultY or 115)
+    end
+    mover:SetFrameStrata(opts.strata or "DIALOG")
+    mover:SetClampedToScreen(true)
+    mover:EnableMouse(true)
+    mover:RegisterForDrag("LeftButton")
+
+    local bg = opts.bgColor or { 0.024, 0.035, 0.063, 0.55 } -- #060910 @ 0.55
+    ApplyFlatBackdrop(mover, bg, 1.0, 0.4157, 0.0, 0.90)
+
+    -- Four crisp 14x14 2px corner brackets
+    local brackets = {}
+    local function AddCorner(pt, ox, oy)
+        local hBar = mover:CreateTexture(nil, "OVERLAY", nil, 2)
+        hBar:SetSize(14, 2)
+        hBar:SetPoint(pt, mover, pt, ox, oy)
+        local vBar = mover:CreateTexture(nil, "OVERLAY", nil, 2)
+        vBar:SetSize(2, 14)
+        vBar:SetPoint(pt, mover, pt, ox, oy)
+        brackets[#brackets + 1] = hBar
+        brackets[#brackets + 1] = vBar
+    end
+    AddCorner("TOPLEFT", 2, -2)
+    AddCorner("TOPRIGHT", -2, -2)
+    AddCorner("BOTTOMLEFT", 2, 2)
+    AddCorner("BOTTOMRIGHT", -2, 2)
+    mover.brackets = brackets
+
+    -- Title / instructional label (mover.text kept for backward compat)
+    local titleFS = mover:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    titleFS:SetPoint("CENTER", mover, "CENTER", 0, 7)
+    titleFS:SetJustifyH("CENTER")
+    titleFS:SetTextColor(1, 1, 1, 1)
+    if opts.fontPath then
+        UI.ApplyFont(titleFS, opts.fontPath, opts.titleFontSize or 12, "OUTLINE")
+    end
+    titleFS:SetText(opts.title or opts.label or "Alert frame unlocked. Drag to reposition.")
+    mover.text = titleFS
+    mover.titleFS = titleFS
+
+    -- Live coordinate readout ("X: 0  Y: 115")
+    local coordFS = mover:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    coordFS:SetPoint("TOP", titleFS, "BOTTOM", 0, -4)
+    coordFS:SetJustifyH("CENTER")
+    if opts.fontPath then
+        UI.ApplyFont(coordFS, opts.fontPath, opts.coordFontSize or 11, "OUTLINE")
+    end
+    coordFS:SetTextColor(PALETTE.TEXT_SECONDARY[1], PALETTE.TEXT_SECONDARY[2], PALETTE.TEXT_SECONDARY[3], 1)
+    coordFS:SetText("X: 0  Y: 0")
+    mover.coordFS = coordFS
+
+    -- Full-height vertical center-snap hairline on UIParent (child of mover so it auto-hides on mover:Hide())
+    local snapHost = CreateFrame("Frame", nil, mover)
+    if snapHost.SetIgnoreParentAlpha then snapHost:SetIgnoreParentAlpha(true) end
+    snapHost:SetPoint("TOP", UIParent, "TOP", 0, 0)
+    snapHost:SetPoint("BOTTOM", UIParent, "BOTTOM", 0, 0)
+    snapHost:SetWidth(2)
+    snapHost:EnableMouse(false)
+    local snapLine = snapHost:CreateTexture(nil, "OVERLAY", nil, 3)
+    snapLine:SetPoint("TOP", snapHost, "TOP", 0, 0)
+    snapLine:SetPoint("BOTTOM", snapHost, "BOTTOM", 0, 0)
+    snapLine:SetWidth(1)
+    snapLine:SetColorTexture(1, 1, 1, 0.16)
+    mover.snapHost = snapHost
+    mover.snapLine = snapLine
+
+    -- Optional sibling-lane reference guide (e.g. DPS showing Pet lane at y=265)
+    local siblingGuide = CreateFrame("Frame", nil, mover,
+        BackdropTemplateMixin and "BackdropTemplate" or nil)
+    if siblingGuide.SetIgnoreParentAlpha then siblingGuide:SetIgnoreParentAlpha(true) end
+    siblingGuide:SetHeight(22)
+    siblingGuide:SetWidth(opts.width or 360)
+    siblingGuide:EnableMouse(false)
+    ApplyFlatBackdrop(siblingGuide, { 0.024, 0.035, 0.063, 0.32 }, 0.58, 0.64, 0.72, 0.45)
+
+    local sibTopLine = siblingGuide:CreateTexture(nil, "ARTWORK", nil, 1)
+    sibTopLine:SetHeight(1)
+    sibTopLine:SetPoint("TOPLEFT", siblingGuide, "TOPLEFT", 0, 0)
+    sibTopLine:SetPoint("TOPRIGHT", siblingGuide, "TOPRIGHT", 0, 0)
+    local sibBotLine = siblingGuide:CreateTexture(nil, "ARTWORK", nil, 1)
+    sibBotLine:SetHeight(1)
+    sibBotLine:SetPoint("BOTTOMLEFT", siblingGuide, "BOTTOMLEFT", 0, 0)
+    sibBotLine:SetPoint("BOTTOMRIGHT", siblingGuide, "BOTTOMRIGHT", 0, 0)
+
+    local sibFS = siblingGuide:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    sibFS:SetPoint("CENTER", siblingGuide, "CENTER", 0, 0)
+    sibFS:SetJustifyH("CENTER")
+    if opts.fontPath then
+        UI.ApplyFont(sibFS, opts.fontPath, 10, "OUTLINE")
+    end
+    siblingGuide.topLine = sibTopLine
+    siblingGuide.bottomLine = sibBotLine
+    siblingGuide.label = sibFS
+    siblingGuide:Hide()
+    mover.siblingGuide = siblingGuide
+
+    local curR, curG, curB = 1.0, 0.4157, 0.0
+    local isSnapped = false
+    mover._minY = opts.minY
+    mover._maxY = opts.maxY
+    mover._dynamicHeight = opts.height
+
+    local function ResolveAccent(r, g, b)
+        if type(r) == "number" and type(g) == "number" and type(b) == "number" then
+            return Clamp(r, 0, 1), Clamp(g, 0, 1), Clamp(b, 0, 1)
+        end
+        if type(opts.theme) == "function" then
+            local ok, tr, tg, tb = pcall(opts.theme)
+            if ok and type(tr) == "number" and type(tg) == "number" and type(tb) == "number" then
+                return Clamp(tr, 0, 1), Clamp(tg, 0, 1), Clamp(tb, 0, 1)
+            end
+        end
+        return UI.GetPlayerClassColor(opts.fallbackColor)
+    end
+
+    local function PaintSnapHighlight(snapped)
+        isSnapped = snapped and true or false
+        mover.isSnapped = isSnapped
+        local t = UI.ComputeAccentTiers(curR, curG, curB)
+        if isSnapped then
+            snapLine:SetWidth(2)
+            snapLine:SetColorTexture(t.lr, t.lg, t.lb, 0.95)
+            coordFS:SetTextColor(t.accentText[1], t.accentText[2], t.accentText[3], 1)
+        else
+            snapLine:SetWidth(1)
+            snapLine:SetColorTexture(1, 1, 1, 0.16)
+            coordFS:SetTextColor(0.86, 0.90, 0.96, 1)
+        end
+    end
+
+    function mover:RefreshTheme(r, g, b)
+        curR, curG, curB = ResolveAccent(r, g, b)
+        local t = UI.ComputeAccentTiers(curR, curG, curB)
+        if self.SetBackdropColor then
+            self:SetBackdropColor(bg[1], bg[2], bg[3], bg[4] or 0.55)
+        end
+        if self.SetBackdropBorderColor then
+            self:SetBackdropBorderColor(t.lr, t.lg, t.lb, 0.90)
+        end
+        for _, bt in ipairs(brackets) do
+            bt:SetColorTexture(t.lr, t.lg, t.lb, 1.0)
+        end
+        PaintSnapHighlight(isSnapped)
+    end
+
+    local function ClampY(y)
+        if mover._minY ~= nil and y < mover._minY then y = mover._minY end
+        if mover._maxY ~= nil and y > mover._maxY then y = mover._maxY end
+        return y
+    end
+
+    local function ReadTargetPosition()
+        local host = (target and target ~= UIParent) and target or mover
+        local point, relativeTo, relativePoint, x, y
+        if host.GetPoint then
+            point, relativeTo, relativePoint, x, y = host:GetPoint(1)
+        end
+        point = point or "CENTER"
+        relativePoint = relativePoint or "CENTER"
+        x = tonumber(x) or 0
+        y = tonumber(y) or 0
+
+        local snapped = false
+        local dispX, dispY = math_floor(x + 0.5), math_floor(y + 0.5)
+        local normalizedCenter = false
+        if point == "CENTER" and relativePoint == "CENTER"
+            and (not relativeTo or relativeTo == UIParent) then
+            if math_abs(x) <= snapThreshold then
+                snapped = true
+                dispX = 0
+            end
+            dispY = math_floor(y + 0.5)
+        elseif host.GetCenter and UIParent and UIParent.GetCenter then
+            local fx, fy = host:GetCenter()
+            local ux, uy = UIParent:GetCenter()
+            if type(fx) == "number" and type(fy) == "number"
+                and type(ux) == "number" and type(uy) == "number"
+                and ux > 0 and uy > 0 then
+                local dx = fx - ux
+                local dy = fy - uy
+                point, relativeTo, relativePoint = "CENTER", UIParent, "CENTER"
+                dispX = math_floor(dx + 0.5)
+                dispY = math_floor(dy + 0.5)
+                normalizedCenter = true
+                if math_abs(dx) <= snapThreshold then
+                    snapped = true
+                    dispX = 0
+                end
+            end
+        end
+        return point, relativeTo, relativePoint, dispX, dispY, snapped, normalizedCenter
+    end
+
+    function mover:UpdateCoords(x, y, snapped)
+        local rx = math_floor((tonumber(x) or 0) + 0.5)
+        local ry = math_floor((tonumber(y) or 0) + 0.5)
+        coordFS:SetText(string_format("X: %d  Y: %d", rx, ry))
+        PaintSnapHighlight(snapped ~= nil and snapped or (math_abs(rx) <= snapThreshold))
+        return rx, ry
+    end
+
+    function mover:RefreshCoords()
+        local _, _, _, x, y, snapped = ReadTargetPosition()
+        self:UpdateCoords(x, y, snapped)
+        return x, y, snapped
+    end
+
+    function mover:SetTitle(text)
+        titleFS:SetText(text or "")
+    end
+
+    function mover:SetDynamicHeight(h)
+        local clamped = math_max(minHeight, math_floor((tonumber(h) or 60) + 0.5))
+        self._dynamicHeight = clamped
+        if target and target ~= UIParent and opts.syncTargetHeight ~= false and target.SetHeight then
+            target:SetHeight(clamped)
+        end
+        if self.SetHeight then
+            self:SetHeight(clamped)
+        end
+        return clamped
+    end
+
+    function mover:SetBounds(minY, maxY)
+        self._minY = minY
+        self._maxY = maxY
+        return minY, maxY
+    end
+
+    function mover:SetSiblingGuide(yDeltaOrOpts, label, color, isAbsoluteY)
+        if yDeltaOrOpts == nil or yDeltaOrOpts == false then
+            siblingGuide:Hide()
+            return
+        end
+        local yOff, lbl, col, absY
+        if type(yDeltaOrOpts) == "table" then
+            if yDeltaOrOpts.y ~= nil then
+                yOff = tonumber(yDeltaOrOpts.y) or 0
+                absY = true
+            else
+                yOff = tonumber(yDeltaOrOpts.yDelta) or 0
+                absY = yDeltaOrOpts.absolute and true or false
+            end
+            lbl = yDeltaOrOpts.label or ""
+            col = yDeltaOrOpts.color
+        else
+            yOff = tonumber(yDeltaOrOpts) or 0
+            lbl = label or ""
+            col = color
+            absY = isAbsoluteY and true or false
+        end
+        local cr = (type(col) == "table" and (col.r or col[1])) or 0.58
+        local cg = (type(col) == "table" and (col.g or col[2])) or 0.72
+        local cb = (type(col) == "table" and (col.b or col[3])) or 0.90
+
+        local w = (self.GetWidth and self:GetWidth()) or opts.width or 360
+        if w and w > 40 then siblingGuide:SetWidth(w) end
+        siblingGuide:ClearAllPoints()
+        if absY then
+            siblingGuide:SetPoint("CENTER", UIParent, "CENTER", 0, yOff)
+        else
+            siblingGuide:SetPoint("CENTER", self, "CENTER", 0, yOff)
+        end
+        if siblingGuide.SetBackdropBorderColor then
+            siblingGuide:SetBackdropBorderColor(cr, cg, cb, 0.50)
+        end
+        sibTopLine:SetColorTexture(cr, cg, cb, 0.55)
+        sibBotLine:SetColorTexture(cr, cg, cb, 0.55)
+        sibFS:SetTextColor(cr, cg, cb, 0.95)
+        sibFS:SetText(lbl)
+        siblingGuide:Show()
+    end
+
+    local function OnDragTick()
+        mover:RefreshCoords()
+    end
+
+    mover:SetScript("OnDragStart", function()
+        if opts.canDrag and not opts.canDrag() then return end
+        local host = (target and target ~= UIParent) and target or mover
+        if host.StartMoving then host:StartMoving() end
+        mover:SetScript("OnUpdate", OnDragTick)
+    end)
+
+    mover:SetScript("OnDragStop", function()
+        mover:SetScript("OnUpdate", nil)
+        local host = (target and target ~= UIParent) and target or mover
+        if host.StopMovingOrSizing then host:StopMovingOrSizing() end
+        local point, relativeTo, relativePoint, x, y, snapped, normalizedCenter = ReadTargetPosition()
+        local clampedY = ClampY(y)
+        local yClamped = (clampedY ~= y)
+        y = clampedY
+        if snapped or yClamped or normalizedCenter then
+            point, relativeTo, relativePoint = "CENTER", UIParent, "CENTER"
+            if snapped then x = 0 end
+            if host.ClearAllPoints and host.SetPoint then
+                host:ClearAllPoints()
+                host:SetPoint(point, UIParent, relativePoint, x, y)
+            end
+        end
+        mover:UpdateCoords(x, y, snapped)
+        local relName = (relativeTo and relativeTo ~= UIParent and relativeTo.GetName and relativeTo:GetName())
+            or "UIParent"
+        if opts.onDragStop then
+            opts.onDragStop(point, relName, relativePoint, x, y, snapped)
+        end
+        if opts.onMove then
+            opts.onMove(point, relName, relativePoint, x, y, snapped)
+        end
+    end)
+
+    mover:SetScript("OnHide", function()
+        mover:SetScript("OnUpdate", nil)
+    end)
+
+    mover:SetScript("OnShow", function()
+        mover:RefreshTheme()
+        mover:RefreshCoords()
+    end)
+
+    mover:RefreshTheme()
+    if opts.siblingGuide then
+        mover:SetSiblingGuide(opts.siblingGuide)
+    end
+    mover:Hide()
+    return mover
 end
 
 -- ============================================================
@@ -955,7 +2227,7 @@ function UI:CreatePanel(opts)
             if closeBtn.SetBackdropBorderColor then closeBtn:SetBackdropBorderColor(0, 0, 0, 0) end
             closeIcon:SetVertexColor(PALETTE.TEXT_SECONDARY[1], PALETTE.TEXT_SECONDARY[2], PALETTE.TEXT_SECONDARY[3], 1)
         end)
-        closeBtn:SetScript("OnClick", function() root:Hide() end)
+        closeBtn:SetScript("OnClick", function() P:Close() end)
         closeBtn.icon = closeIcon
         P.closeBtn = closeBtn
 
@@ -1592,8 +2864,18 @@ function PanelMixin:CreateHudPreview(opts)
     })
     steadyBtn:SetPoint("RIGHT", foldBtn, "LEFT", -6, 0)
 
+    local cueHandler = type(opts.onPlayCue) == "function" and opts.onPlayCue or nil
+    local cueBtn = self:FlatButton(bar, {
+        text     = opts.cueText or "Play Cue",
+        width    = opts.cueWidth or 74,
+        height   = 20,
+        fontSize = 10,
+    })
+    cueBtn:SetPoint("RIGHT", steadyBtn, "LEFT", -6, 0)
+    if not cueHandler then cueBtn:Hide() end
+
     local anchorFS = bar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    anchorFS:SetPoint("RIGHT", steadyBtn, "LEFT", -10, 0)
+    anchorFS:SetPoint("RIGHT", cueHandler and cueBtn or steadyBtn, "LEFT", -10, 0)
     self:Reface(anchorFS, 10, "")
     anchorFS:SetTextColor(PALETTE.TEXT_MUTED[1], PALETTE.TEXT_MUTED[2], PALETTE.TEXT_MUTED[3], 1)
 
@@ -1643,6 +2925,28 @@ function PanelMixin:CreateHudPreview(opts)
     AddBracket("BOTTOMLEFT", 6, 6)
     AddBracket("BOTTOMRIGHT", -6, 6)
 
+    -- SW3: Optional focus pill tucked inside the top-left viewfinder corner
+    local focusPill = CreateFrame("Frame", nil, stage,
+        BackdropTemplateMixin and "BackdropTemplate" or nil)
+    focusPill:SetHeight(18)
+    focusPill:SetWidth(80)
+    focusPill:SetPoint("TOPLEFT", stage, "TOPLEFT", 14, -7)
+    focusPill:SetFrameLevel((stage:GetFrameLevel() or 0) + 4)
+    ApplyFlatBackdrop(focusPill, { 0, 0, 0, 0 }, 1, 1, 1, 0.14)
+    UI.ApplyMachinedPlate(focusPill, PALETTE.BG_RAISED)
+    local focusDot = focusPill:CreateTexture(nil, "ARTWORK")
+    focusDot:SetSize(6, 6)
+    focusDot:SetPoint("LEFT", focusPill, "LEFT", 6, 0)
+    if focusDot.SetTexture then focusDot:SetTexture(HEX_DOT_TEXTURE) end
+    DisablePixelSnap(focusDot)
+    local focusFS = focusPill:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    focusFS:SetPoint("LEFT", focusDot, "RIGHT", 5, 0)
+    self:Reface(focusFS, 10, "")
+    focusFS:SetTextColor(1, 1, 1, 1)
+    focusPill.dot = focusDot
+    focusPill.label = focusFS
+    focusPill:Hide()
+
     local hudBox = CreateFrame("Frame", nil, stage,
         BackdropTemplateMixin and "BackdropTemplate" or nil)
     hudBox:SetSize(560, math_max(44, EXPANDED_H - BAR_H - 10))
@@ -1651,19 +2955,24 @@ function PanelMixin:CreateHudPreview(opts)
 
     local animFrame = CreateFrame("Frame", nil, hudBox)
     animFrame:SetAllPoints(hudBox)
-    local ag = animFrame:CreateAnimationGroup()
-    ag:SetLooping("REPEAT")
-    local a1 = ag:CreateAnimation("Alpha")
-    a1:SetFromAlpha(1); a1:SetToAlpha(0.45); a1:SetDuration(0.45); a1:SetOrder(1)
-    local a2 = ag:CreateAnimation("Alpha")
-    a2:SetFromAlpha(0.45); a2:SetToAlpha(1); a2:SetDuration(0.45); a2:SetOrder(2)
 
+    -- SW1: Shared phase-locked priority-tiered breathing group matching live combat 1:1
+    local breathGroup = UI.CreateBreathingTierGroup(animFrame, { autoPlay = false })
+    local ag = breathGroup.tiers[UI.PRIO_NORMAL].ag
+
+    local lineWrappers = {}
     local lines = {}
     for i = 1, 3 do
-        local fs = animFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalHuge")
+        local wrap = CreateFrame("Frame", nil, breathGroup:GetTierFrame(UI.PRIO_NORMAL))
+        wrap:SetSize(560, 26)
+        wrap:SetPoint("CENTER", animFrame, "CENTER", 0, 0)
+        wrap:Hide()
+        local fs = wrap:CreateFontString(nil, "OVERLAY", "GameFontNormalHuge")
+        fs:SetPoint("CENTER", wrap, "CENTER", 0, 0)
         fs:SetJustifyH("CENTER")
         fs:SetShadowOffset(2, -2)
         fs:Hide()
+        lineWrappers[i] = wrap
         lines[i] = fs
     end
 
@@ -1671,6 +2980,10 @@ function PanelMixin:CreateHudPreview(opts)
     local function PaintStageAccents(r, g, b)
         local t = UI.ComputeAccentTiers(r, g, b)
         PaintDot(r, g, b)
+        if focusDot.SetVertexColor then focusDot:SetVertexColor(t.lr, t.lg, t.lb, 1) end
+        if focusPill.SetBackdropBorderColor then
+            focusPill:SetBackdropBorderColor(t.lr, t.lg, t.lb, t.strokeAlpha * 0.75)
+        end
         local ba = t.reticleA
         for _, bt in ipairs(bracketTexes) do
             bt:SetColorTexture(t.lr, t.lg, t.lb, ba)
@@ -1692,36 +3005,74 @@ function PanelMixin:CreateHudPreview(opts)
     local steadyInspect = false
     local tabCollapsePref = {}
     local lastState = nil
+    local focusLabelText = nil
+    local focusedRowKey = nil
+    local activeLineTiers = {}
+
+    local preview = {
+        frame        = shell,
+        stage        = stage,
+        statusDot    = dot,
+        brackets     = bracketTexes,
+        crossVTop    = crossVTop,
+        crossVBottom = crossVBottom,
+        crossHLeft   = crossHLeft,
+        crossHRight  = crossHRight,
+        hudBox       = hudBox,
+        animFrame    = animFrame,
+        breathGroup  = breathGroup,
+        flashGroup   = ag,
+        lineWrappers = lineWrappers,
+        lines        = lines,
+        foldBtn      = foldBtn,
+        steadyBtn    = steadyBtn,
+        cueBtn       = cueBtn,
+        focusPill    = focusPill,
+    }
 
     local function SyncPulse()
         if not lastState then return end
-        local count = math_min(3, #(lastState.lines or {}))
-        if lastState.flash and count > 0 and not steadyInspect then
-            local style = lastState.flashStyle or "pulse"
-            -- Preview pulse floors at 0.45 for comfortable inspection; live HUD stays at 0.15
-            local toAlpha = style == "fade" and 0.60 or 0.45
-            local dur = style == "fade" and 0.80 or 0.45
-            if ag:IsPlaying() then ag:Stop() end
-            a1:SetFromAlpha(1); a1:SetToAlpha(toAlpha); a1:SetDuration(dur)
-            a2:SetFromAlpha(toAlpha); a2:SetToAlpha(1); a2:SetDuration(dur)
-            ag:Play()
+        local items = lastState.lines or {}
+        local count = math_min(3, #items)
+        local rawStyle = (lastState.flash == false) and "static" or (lastState.flashStyle or "pulse")
+        local shouldBreathe = (count > 0) and (not steadyInspect) and (NormalizeFlashStyle(rawStyle, lastState.flash ~= false) ~= "static")
+
+        breathGroup:Configure(rawStyle, shouldBreathe)
+        if shouldBreathe then
+            breathGroup:SyncActiveTiers(activeLineTiers)
+            breathGroup:Play()
+            local highestTier = UI.PRIO_NORMAL
+            for tierId = 4, 1, -1 do
+                if activeLineTiers[tierId] then
+                    highestTier = tierId
+                    break
+                end
+            end
+            preview.flashGroup = breathGroup.tiers[highestTier].ag
         else
-            if ag:IsPlaying() then ag:Stop() end
+            breathGroup:Stop()
             animFrame:SetAlpha(1)
+        end
+    end
+
+    local function SyncAnchorPos()
+        anchorFS:ClearAllPoints()
+        if collapsed then
+            anchorFS:SetPoint("RIGHT", foldBtn, "LEFT", -10, 0)
+        elseif cueHandler then
+            anchorFS:SetPoint("RIGHT", cueBtn, "LEFT", -10, 0)
+        else
+            anchorFS:SetPoint("RIGHT", steadyBtn, "LEFT", -10, 0)
         end
     end
 
     local function ApplyCollapse()
         stage:SetShown(not collapsed)
         steadyBtn:SetShown(not collapsed)
+        cueBtn:SetShown((not collapsed) and (cueHandler ~= nil))
         shell:SetHeight(collapsed and BAR_H or EXPANDED_H)
         foldBtn:SetText(collapsed and expandText or collapseText)
-        anchorFS:ClearAllPoints()
-        if collapsed then
-            anchorFS:SetPoint("RIGHT", foldBtn, "LEFT", -10, 0)
-        else
-            anchorFS:SetPoint("RIGHT", steadyBtn, "LEFT", -10, 0)
-        end
+        SyncAnchorPos()
     end
 
     foldBtn:SetScript("OnClick", function()
@@ -1738,27 +3089,49 @@ function PanelMixin:CreateHudPreview(opts)
         SyncPulse()
     end)
 
+    cueBtn:SetScript("OnClick", function()
+        if type(cueHandler) == "function" then
+            cueHandler(focusedRowKey, lastState)
+        end
+    end)
+
     -- Re-anchor body below the preview strip
     self.body:ClearAllPoints()
     self.body:SetPoint("TOPLEFT", shell, "BOTTOMLEFT", 0, 0)
     self.body:SetPoint("BOTTOMRIGHT", self.footerBar, "TOPRIGHT", 0, 0)
 
-    local preview = {
-        frame        = shell,
-        stage        = stage,
-        statusDot    = dot,
-        brackets     = bracketTexes,
-        crossVTop    = crossVTop,
-        crossVBottom = crossVBottom,
-        crossHLeft   = crossHLeft,
-        crossHRight  = crossHRight,
-        hudBox       = hudBox,
-        animFrame    = animFrame,
-        flashGroup   = ag,
-        lines        = lines,
-        foldBtn      = foldBtn,
-        steadyBtn    = steadyBtn,
-    }
+    function preview:SetFocusLabel(txt)
+        if type(txt) ~= "string" or txt == "" then
+            focusLabelText = nil
+            focusPill:Hide()
+            return
+        end
+        focusLabelText = txt
+        focusPill:Show()
+        focusFS:SetText(txt)
+        local uw = focusFS.GetUnboundedStringWidth and focusFS:GetUnboundedStringWidth() or 0
+        local sw = focusFS.GetStringWidth and focusFS:GetStringWidth() or 0
+        local textW = math_max(uw, sw)
+        if textW <= 0 then textW = #txt * 6 end
+        focusPill:SetWidth(math_max(56, math_ceil(textW + 24)))
+    end
+    function preview:GetFocusLabel() return focusLabelText end
+    function preview:SetFocusedRow(key, label)
+        focusedRowKey = key
+        if label ~= nil then
+            self:SetFocusLabel(label)
+        elseif key == nil then
+            self:SetFocusLabel(nil)
+        end
+    end
+    function preview:GetFocusedRow() return focusedRowKey end
+    function preview:SetCueHandler(fn)
+        cueHandler = type(fn) == "function" and fn or nil
+        ApplyCollapse()
+    end
+    function preview:GetBreathSpec(tier)
+        return breathGroup:GetSpec(tier)
+    end
     function preview:SetCollapsed(v)
         collapsed = v and true or false
         ApplyCollapse()
@@ -1793,6 +3166,8 @@ function PanelMixin:CreateHudPreview(opts)
         lastState = state
         if state.summary ~= nil then summaryFS:SetText(state.summary) end
         if state.anchorText ~= nil then anchorFS:SetText(state.anchorText) end
+        if state.focusLabel ~= nil then self:SetFocusLabel(state.focusLabel) end
+        if state.focusedRow ~= nil then focusedRowKey = state.focusedRow end
         unlockedState = state.unlocked and true or false
         local tr, tg, tb = 1, 1, 1
         if self.theme then tr, tg, tb = self.theme() end
@@ -1806,22 +3181,31 @@ function PanelMixin:CreateHudPreview(opts)
         elseif count == 2 then previewSize = math_min(previewSize, 20) end
         local lineStep = previewSize + 3
         local totalH = count > 0 and ((count - 1) * lineStep) or 0
+        local defaultTier = state.priority or state.tier or UI.PRIO_NORMAL
 
+        activeLineTiers = {}
         for i = 1, 3 do
+            local wrap = lineWrappers[i]
             local fs = lines[i]
             local item = items[i]
             if item and i <= count then
+                local tierId = NormalizeBreathTier(item.priority or item.tier or defaultTier)
+                activeLineTiers[tierId] = true
+                breathGroup:AttachRow(wrap, tierId)
                 if state.fontPath then
                     ApplyFontWithFallback(fs, state.fontPath, previewSize, state.fontFlags or "OUTLINE")
                 end
                 local c = item.color or PALETTE.TEXT_LABEL
                 fs:SetTextColor(c.r or c[1] or 1, c.g or c[2] or 1, c.b or c[3] or 1, 1)
                 fs:SetText(item.text or "")
-                fs:ClearAllPoints()
+                wrap:ClearAllPoints()
                 local yOff = (totalH / 2) - (i - 1) * lineStep
-                fs:SetPoint("CENTER", animFrame, "CENTER", 0, yOff)
+                wrap:SetHeight(previewSize + 8)
+                wrap:SetPoint("CENTER", animFrame, "CENTER", 0, yOff)
+                wrap:Show()
                 fs:Show()
             else
+                wrap:Hide()
                 fs:Hide()
             end
         end
@@ -1829,9 +3213,194 @@ function PanelMixin:CreateHudPreview(opts)
         SyncPulse()
     end
     preview.theme = self.theme
+    if opts.focusLabel then preview:SetFocusLabel(opts.focusLabel) end
+    if opts.focusedRow ~= nil then focusedRowKey = opts.focusedRow end
     self.preview = preview
     return preview
 end
+
+-- ============================================================
+-- SW3: Unsupported-Spec / Forever Gate Overlay Helper (with dynamic getReason)
+-- ============================================================
+function PanelMixin:CreateUnsupportedGate(opts)
+    if not self.root then return nil end
+    opts = type(opts) == "table" and opts or {}
+    local panelOpts = self._opts or {}
+
+    local gate = CreateFrame("Frame", opts.name, self.root,
+        BackdropTemplateMixin and "BackdropTemplate" or nil)
+    if self.titleBar then
+        gate:SetPoint("TOPLEFT", self.titleBar, "BOTTOMLEFT", 0, 0)
+    else
+        gate:SetPoint("TOPLEFT", self.root, "TOPLEFT", 1, -1)
+    end
+    gate:SetPoint("BOTTOMRIGHT", self.root, "BOTTOMRIGHT", -1, 1)
+    if gate.SetBackdrop then
+        gate:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8x8" })
+        gate:SetBackdropColor(PALETTE.BG_CANVAS[1], PALETTE.BG_CANVAS[2],
+            PALETTE.BG_CANVAS[3], PALETTE.BG_CANVAS[4])
+    end
+    gate:Hide()
+
+    local gateCard = self:Card(gate, {
+        width  = opts.width or 460,
+        height = opts.height or 210,
+    })
+    gateCard:SetPoint("CENTER", gate, "CENTER", 0, 10)
+
+    local topAnchor = gateCard
+    local topOffset = -20
+    local embFrame = opts.emblemFrame or panelOpts.emblemFrame
+    local embMark  = opts.emblemMark  or panelOpts.emblemMark
+    local logoTexPath = opts.logo or panelOpts.logo
+
+    if embFrame or embMark or logoTexPath then
+        local gateSeat = CreateFrame("Frame", nil, gateCard)
+        gateSeat:SetSize(52, 52)
+        gateSeat:SetPoint("TOP", gateCard, "TOP", 0, -20)
+        local gateSeatTex = gateSeat:CreateTexture(nil, "ARTWORK", nil, -1)
+        gateSeatTex:SetAllPoints(true)
+        if gateSeatTex.SetTexture then gateSeatTex:SetTexture(SEAT_TEXTURE) end
+        DisablePixelSnap(gateSeatTex)
+
+        local gateLogo = CreateFrame("Frame", nil, gateSeat)
+        gateLogo:SetSize(38, 38)
+        gateLogo:SetPoint("CENTER", gateSeat, "CENTER", 0, 0)
+        if embFrame or embMark then
+            if embFrame then
+                local ft = gateLogo:CreateTexture(nil, "ARTWORK", nil, 0)
+                ft:SetAllPoints(true)
+                ft:SetTexture(embFrame, nil, nil, "TRILINEAR")
+                DisablePixelSnap(ft)
+            end
+            if embMark then
+                local mt = gateLogo:CreateTexture(nil, "ARTWORK", nil, 1)
+                mt:SetAllPoints(true)
+                mt:SetTexture(embMark, nil, nil, "TRILINEAR")
+                DisablePixelSnap(mt)
+                self:TrackColor(function(r, g, b)
+                    local lr, lg, lb = UI.ComputeLightColor(r, g, b)
+                    mt:SetVertexColor(lr, lg, lb, 1)
+                end)
+                local lr, lg, lb = UI.ComputeLightColor(self.theme())
+                mt:SetVertexColor(lr, lg, lb, 1)
+            end
+        elseif logoTexPath then
+            local lt = gateLogo:CreateTexture(nil, "ARTWORK", nil, 1)
+            lt:SetAllPoints(true)
+            lt:SetTexture(logoTexPath, nil, nil, "TRILINEAR")
+            DisablePixelSnap(lt)
+        end
+        topAnchor = gateSeat
+        topOffset = -12
+    end
+
+    local defaultTitle  = opts.title or "Spec Not Supported"
+    local defaultReason = opts.reason or opts.subtitle or ""
+
+    local headerFS = gateCard:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    self:Reface(headerFS, 18, "")
+    if topAnchor == gateCard then
+        headerFS:SetPoint("TOP", gateCard, "TOP", 0, -28)
+    else
+        headerFS:SetPoint("TOP", topAnchor, "BOTTOM", 0, topOffset)
+    end
+    headerFS:SetText(defaultTitle)
+    headerFS:SetTextColor(1, 1, 1, 1)
+
+    local reasonFS = gateCard:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    self:Reface(reasonFS, 12, "")
+    reasonFS:SetPoint("TOP", headerFS, "BOTTOM", 0, -10)
+    reasonFS:SetWidth((opts.width or 460) - 40)
+    reasonFS:SetJustifyH("CENTER")
+    reasonFS:SetTextColor(PALETTE.TEXT_SECONDARY[1], PALETTE.TEXT_SECONDARY[2],
+        PALETTE.TEXT_SECONDARY[3], 1)
+    reasonFS:SetText(defaultReason)
+
+    local gateCtrl = {
+        frame    = gate,
+        card     = gateCard,
+        headerFS = headerFS,
+        reasonFS = reasonFS,
+        subFS    = reasonFS,
+    }
+
+    function gateCtrl:SetTitle(text)
+        headerFS:SetText((type(text) == "string" and text ~= "") and text or defaultTitle)
+    end
+
+    function gateCtrl:SetReason(text)
+        reasonFS:SetText((type(text) == "string" and text ~= "") and text or defaultReason)
+    end
+
+    function gateCtrl:Refresh(overrideReason, overrideTitle)
+        local resolvedTitle  = overrideTitle
+        local resolvedReason = overrideReason
+
+        if resolvedReason == nil and type(opts.getReason) == "function" then
+            local ok, r1, r2 = pcall(opts.getReason)
+            if ok then
+                if type(r1) == "table" then
+                    if type(r1.reason) == "string" and r1.reason ~= "" then resolvedReason = r1.reason end
+                    if resolvedTitle == nil and type(r1.title) == "string" and r1.title ~= "" then
+                        resolvedTitle = r1.title
+                    end
+                else
+                    if type(r1) == "string" and r1 ~= "" then resolvedReason = r1 end
+                    if resolvedTitle == nil and type(r2) == "string" and r2 ~= "" then
+                        resolvedTitle = r2
+                    end
+                end
+            end
+        end
+
+        if resolvedTitle == nil and type(opts.getTitle) == "function" then
+            local ok, t1 = pcall(opts.getTitle)
+            if ok and type(t1) == "string" and t1 ~= "" then
+                resolvedTitle = t1
+            end
+        end
+
+        self:SetTitle(resolvedTitle or defaultTitle)
+        self:SetReason(resolvedReason or defaultReason)
+    end
+
+    gate:SetScript("OnShow", function()
+        gateCtrl:Refresh()
+    end)
+
+    local panelRef = self
+    function gateCtrl:Show(overrideReason, overrideTitle)
+        if panelRef.preview and panelRef.preview.frame then panelRef.preview.frame:Hide() end
+        if panelRef.body then panelRef.body:Hide() end
+        if panelRef.footerBar then panelRef.footerBar:Hide() end
+        if panelRef.SetSpecBadge then panelRef:SetSpecBadge(nil) end
+        self:Refresh(overrideReason, overrideTitle)
+        gate:Show()
+    end
+
+    function gateCtrl:Hide()
+        gate:Hide()
+        if panelRef.preview and panelRef.preview.frame then panelRef.preview.frame:Show() end
+        if panelRef.body then panelRef.body:Show() end
+        if panelRef.footerBar then panelRef.footerBar:Show() end
+        if panelRef.SelectTab and panelRef.activeTab then
+            panelRef:SelectTab(panelRef.activeTab, false)
+        end
+    end
+
+    function gateCtrl:SetShown(v, overrideReason, overrideTitle)
+        if v then self:Show(overrideReason, overrideTitle) else self:Hide() end
+    end
+
+    function gateCtrl:IsShown()
+        return gate:IsShown()
+    end
+
+    self.gate = gateCtrl
+    return gateCtrl
+end
+PanelMixin.CreateGateOverlay = PanelMixin.CreateUnsupportedGate
 
 function PanelMixin:SetWatermarkVisible(visible)
     if visible == nil then
@@ -2088,13 +3657,16 @@ end
 -- ============================================================
 -- Tabs
 -- ============================================================
-function PanelMixin:SelectTab(index)
+function PanelMixin:SelectTab(index, isUser)
     if self._closeDropdownMenu then self._closeDropdownMenu() end
+    local prevTab = self.activeTab
     local r, g, b = self.theme()
     local t = UI.ComputeAccentTiers(r, g, b)
+    local selectedTab
     for i, tab in ipairs(self.tabs) do
         local sel = (i == index)
         tab.container:SetShown(sel)
+        if sel then selectedTab = tab end
         if self.floating then
             if tab.activeBar then
                 tab.activeBar:SetShown(sel)
@@ -2122,6 +3694,19 @@ function PanelMixin:SelectTab(index)
         end
     end
     self.activeTab = index
+    -- SW2: Tactile tab content fade (0.45 -> 1.0 over 0.10s OUT) + guarded native SFX on user click
+    if prevTab ~= nil and prevTab ~= index and selectedTab and selectedTab.container then
+        UI.RiseFrame(selectedTab.container, {
+            fromAlpha = 0.45,
+            toAlpha   = 1.0,
+            duration  = 0.10,
+            smoothing = "OUT",
+            force     = true,
+        })
+    end
+    if isUser and prevTab ~= index then
+        UI.PlayChromeSound("IG_CHARACTER_INFO_TAB")
+    end
     if self.preview and self.preview._onTabSelected then
         self.preview:_onTabSelected(index)
     end
@@ -2234,7 +3819,7 @@ function PanelMixin:AddTab(label, opts)
         self.tabs[index] = tab
         if opts and opts.badge ~= nil then self:SetTabBadge(index, opts.badge) end
 
-        btn:SetScript("OnClick", function() self:SelectTab(index) end)
+        btn:SetScript("OnClick", function() self:SelectTab(index, true) end)
         if index == 1 then self:SelectTab(1) end
 
         return scroll.content, tab
@@ -2287,7 +3872,7 @@ function PanelMixin:AddTab(label, opts)
     tab.content = scroll.content
     self.tabs[index] = tab
 
-    btn:SetScript("OnClick", function() self:SelectTab(index) end)
+    btn:SetScript("OnClick", function() self:SelectTab(index, true) end)
     if index == 1 then self:SelectTab(1) end
 
     return scroll.content, tab
@@ -3277,26 +4862,56 @@ function PanelMixin:ToggleSwitch(parent, opts)
     bottomRim:Hide()
     cb.bottomRim = bottomRim
 
-    local knobHalo = cb:CreateTexture(nil, "ARTWORK", nil, 2)
+    local knobHolder = CreateFrame("Frame", nil, cb)
+    knobHolder:SetSize(knobSz, knobSz)
+    knobHolder:SetPoint("LEFT", cb, "LEFT", 2, 0)
+
+    local knobHalo = knobHolder:CreateTexture(nil, "ARTWORK", nil, 2)
     knobHalo:SetSize(knobSz + 8, knobSz + 6)
+    knobHalo:SetPoint("CENTER", knobHolder, "CENTER", 0, -1)
     if knobHalo.SetTexture then knobHalo:SetTexture(GLOW_TEXTURE) end
     SetAdditiveSafe(knobHalo)
     DisablePixelSnap(knobHalo)
     knobHalo:Hide()
 
-    local knobRim = cb:CreateTexture(nil, "ARTWORK", nil, 3)
-    knobRim:SetSize(knobSz, knobSz)
+    local knobRim = knobHolder:CreateTexture(nil, "ARTWORK", nil, 3)
+    knobRim:SetAllPoints(knobHolder)
 
-    local knob = cb:CreateTexture(nil, "OVERLAY", nil, 1)
+    local knob = knobHolder:CreateTexture(nil, "OVERLAY", nil, 1)
     knob:SetSize(math_max(5, knobSz - 2), math_max(5, knobSz - 2))
+    knob:SetPoint("CENTER", knobHolder, "CENTER", 0, 0)
+    cb.knobHolder = knobHolder
     cb.knob = knob
 
-    local function Paint(r, g, b)
+    -- SW2: Pure C++ Translation AnimationGroup for 0.10s OUT knob slide on user click
+    local slideAG, slideAnim
+    local slideGen = 0
+    local travel = math_max(1, w - knobSz - 4)
+    if knobHolder.CreateAnimationGroup then
+        slideAG = knobHolder:CreateAnimationGroup()
+        if slideAG and slideAG.CreateAnimation then
+            slideAnim = slideAG:CreateAnimation("Translation")
+            if slideAnim then
+                if slideAnim.SetOrder then slideAnim:SetOrder(1) end
+                if slideAnim.SetDuration then slideAnim:SetDuration(0.10) end
+                SetAnimSmoothing(slideAnim, "OUT")
+            end
+        end
+    end
+    cb.slideGroup = slideAG
+
+    local function AnchorKnob(on)
+        knobHolder:ClearAllPoints()
+        if on then
+            knobHolder:SetPoint("RIGHT", cb, "RIGHT", -2, 0)
+        else
+            knobHolder:SetPoint("LEFT", cb, "LEFT", 2, 0)
+        end
+    end
+
+    local function Paint(r, g, b, animate)
         local t = UI.ComputeAccentTiers(r, g, b)
         local on = cb:GetChecked() and true or false
-        knobRim:ClearAllPoints()
-        knob:ClearAllPoints()
-        knobHalo:ClearAllPoints()
         if on then
             if cb.SetBackdropBorderColor then
                 cb:SetBackdropBorderColor(1, 1, 1, 0.14)
@@ -3307,11 +4922,8 @@ function PanelMixin:ToggleSwitch(parent, opts)
             trackGlow:Show()
             bottomRim:SetColorTexture(t.lr, t.lg, t.lb, 0.90)
             bottomRim:Show()
-            knobRim:SetPoint("RIGHT", cb, "RIGHT", -2, 0)
             knobRim:SetColorTexture(t.lr, t.lg, t.lb, 1.0)
-            knob:SetPoint("CENTER", knobRim, "CENTER", 0, 0)
             knob:SetColorTexture(0.95, 0.97, 1.0, 1.0)
-            knobHalo:SetPoint("CENTER", knobRim, "CENTER", 0, -1)
             if knobHalo.SetVertexColor then
                 knobHalo:SetVertexColor(t.lr, t.lg, t.lb, Clamp(0.36 * t.k, 0.22, 0.50))
             end
@@ -3324,27 +4936,56 @@ function PanelMixin:ToggleSwitch(parent, opts)
                 cb:SetBackdropBorderColor(PALETTE.BORDER_INPUT[1], PALETTE.BORDER_INPUT[2],
                     PALETTE.BORDER_INPUT[3], PALETTE.BORDER_INPUT[4])
             end
-            knobRim:SetPoint("LEFT", cb, "LEFT", 2, 0)
             knobRim:SetColorTexture(0.46, 0.52, 0.62, 0.92)
-            knob:SetPoint("CENTER", knobRim, "CENTER", 0, 0)
             knob:SetColorTexture(0.36, 0.41, 0.50, 0.95)
+        end
+
+        slideGen = slideGen + 1
+        local gen = slideGen
+        if slideAG and slideAG.IsPlaying and slideAG:IsPlaying() and slideAG.Stop then
+            slideAG:Stop()
+        end
+
+        if animate and slideAG and slideAnim and slideAnim.SetOffset then
+            AnchorKnob(not on)
+            slideAnim:SetOffset(on and travel or -travel, 0)
+            if slideAnim.SetDuration then slideAnim:SetDuration(0.10) end
+            SetAnimSmoothing(slideAnim, "OUT")
+            if slideAG.SetScript then
+                slideAG:SetScript("OnFinished", function()
+                    if slideGen ~= gen then return end
+                    AnchorKnob(on)
+                end)
+            end
+            if slideAG.Play then slideAG:Play() end
+            if not (slideAG.IsPlaying and slideAG:IsPlaying()) then
+                AnchorKnob(on)
+            end
+        else
+            AnchorKnob(on)
         end
     end
 
-    self:TrackColor(Paint)
+    self:TrackColor(function(r, g, b) Paint(r, g, b, false) end)
     local initial = opts.get and (opts.get() and true or false) or false
     cb:SetChecked(initial)
-    Paint(self.theme())
+    do
+        local r, g, b = self.theme()
+        Paint(r, g, b, false)
+    end
 
     cb:SetScript("OnClick", function(s)
         local on = s:GetChecked() and true or false
-        Paint(self.theme())
+        local r, g, b = self.theme()
+        Paint(r, g, b, true)
+        UI.PlayChromeSound(on and "IG_MAINMENU_OPTION_CHECKBOX_ON" or "IG_MAINMENU_OPTION_CHECKBOX_OFF")
         if opts.set then opts.set(on) end
     end)
     if opts.tooltip then self:Tooltip(cb, opts.tooltip) end
     cb.Refresh = function()
         if opts.get then cb:SetChecked(opts.get() and true or false) end
-        Paint(self.theme())
+        local r, g, b = self.theme()
+        Paint(r, g, b, false)
     end
     return cb
 end
@@ -4618,8 +6259,23 @@ function PanelMixin:BuildProfilesTab(tab, opts)
             local exportBtn = self:FlatButton(ib, {
                 text = exportLabel, width = 115, height = 24, variant = "default",
                 onClick = function()
-                    local str = UI.Encode(opts.wrap(mgr:ActiveTable()))
-                    box:SetText(str or ""); box:HighlightText(); box:SetFocus()
+                    local payload, wrapErr = opts.wrap(mgr:ActiveTable())
+                    if type(payload) ~= "table" then
+                        box:SetText("")
+                        SyncPlaceholder()
+                        statusFS:SetText((type(wrapErr) == "string" and wrapErr ~= "")
+                            and wrapErr or (T.exportFailed or T.invalid or ""))
+                        return
+                    end
+                    local str, encErr = UI.Encode(payload, opts.encodeOpts)
+                    if not str then
+                        box:SetText("")
+                        SyncPlaceholder()
+                        statusFS:SetText((type(encErr) == "string" and encErr ~= "")
+                            and encErr or (T.exportFailed or T.invalid or ""))
+                        return
+                    end
+                    box:SetText(str); box:HighlightText(); box:SetFocus()
                     SyncPlaceholder()
                     statusFS:SetText(T.exported or "")
                 end,
@@ -4630,10 +6286,10 @@ function PanelMixin:BuildProfilesTab(tab, opts)
             local importBtn = self:FlatButton(ib, {
                 text = importLabel, width = 115, height = 24, variant = "default",
                 onClick = function()
-                    local decoded = UI.Decode(box:GetText())
-                    if not decoded then statusFS:SetText(T.invalid or ""); return end
-                    local inner = opts.unwrap(decoded)
-                    if not inner then statusFS:SetText(T.notMine or ""); return end
+                    local decoded, decErr = UI.Decode(box:GetText(), opts.decodeOpts)
+                    if not decoded then statusFS:SetText(T.invalid or decErr or ""); return end
+                    local inner, unwrapErr = opts.unwrap(decoded)
+                    if not inner then statusFS:SetText(T.notMine or unwrapErr or ""); return end
                     Confirm(T.confirmImport or "Overwrite the active profile with the imported settings?",
                         function()
                             if mgr:Overwrite(inner) then statusFS:SetText(T.imported or ""); reload() end
@@ -4674,11 +6330,23 @@ function PanelMixin:BuildProfilesTab(tab, opts)
 
             local ioH = ioCard:FitHeight(106)
             totalH = totalH + ioH + 10
+            tab._profilesWidgets = {
+                profCard  = profCard,
+                ioCard    = ioCard,
+                box       = box,
+                exportBtn = exportBtn,
+                importBtn = importBtn,
+                statusFS  = statusFS,
+            }
+        else
+            tab._profilesWidgets = {
+                profCard = profCard,
+            }
         end
 
         tab.scroll:SetContentHeight(totalH)
         self:RefreshTheme()
-        return
+        return tab._profilesWidgets
     end
 
     local LCOL, RCOL = 16, 170
@@ -4761,18 +6429,31 @@ function PanelMixin:BuildProfilesTab(tab, opts)
 
         local exportBtn = self:Button(content, { text = T.export or "Export", width = 125,
             onClick = function()
-                local str = UI.Encode(opts.wrap(mgr:ActiveTable()))
-                box:SetText(str or ""); box:HighlightText(); box:SetFocus()
+                local payload, wrapErr = opts.wrap(mgr:ActiveTable())
+                if type(payload) ~= "table" then
+                    box:SetText("")
+                    statusFS:SetText((type(wrapErr) == "string" and wrapErr ~= "")
+                        and wrapErr or (T.exportFailed or T.invalid or ""))
+                    return
+                end
+                local str, encErr = UI.Encode(payload, opts.encodeOpts)
+                if not str then
+                    box:SetText("")
+                    statusFS:SetText((type(encErr) == "string" and encErr ~= "")
+                        and encErr or (T.exportFailed or T.invalid or ""))
+                    return
+                end
+                box:SetText(str); box:HighlightText(); box:SetFocus()
                 statusFS:SetText(T.exported or "")
             end })
         exportBtn:SetPoint("TOPLEFT", content, "TOPLEFT", LCOL, y)
 
         local importBtn = self:Button(content, { text = T.import or "Import", width = 125,
             onClick = function()
-                local decoded = UI.Decode(box:GetText())
-                if not decoded then statusFS:SetText(T.invalid or ""); return end
-                local inner = opts.unwrap(decoded)
-                if not inner then statusFS:SetText(T.notMine or ""); return end
+                local decoded, decErr = UI.Decode(box:GetText(), opts.decodeOpts)
+                if not decoded then statusFS:SetText(T.invalid or decErr or ""); return end
+                local inner, unwrapErr = opts.unwrap(decoded)
+                if not inner then statusFS:SetText(T.notMine or unwrapErr or ""); return end
                 Confirm(T.confirmImport or "Overwrite the active profile with the imported settings?",
                     function()
                         if mgr:Overwrite(inner) then statusFS:SetText(T.imported or ""); reload() end
@@ -4783,10 +6464,17 @@ function PanelMixin:BuildProfilesTab(tab, opts)
         statusFS:SetPoint("TOPLEFT", sf, "BOTTOMLEFT", 4, -8)
         statusFS:SetText("")
         y = y - 36 - 90 - 26
+        tab._profilesWidgets = {
+            box       = box,
+            exportBtn = exportBtn,
+            importBtn = importBtn,
+            statusFS  = statusFS,
+        }
     end
 
     tab.scroll:SetContentHeight(-y + 20)
     self:RefreshTheme()
+    return tab._profilesWidgets
 end
 
 -- ============================================================
@@ -5041,12 +6729,37 @@ function PanelMixin:Register()
     return self.categoryID
 end
 
-function PanelMixin:Open(forceShow)
+function PanelMixin:Close(silent)
+    if self.floating and self.root then
+        local wasShown = self.root:IsShown()
+        local riseAG = rawget(self.root, "_nemRiseAG")
+        if riseAG and riseAG.IsPlaying and riseAG:IsPlaying() and riseAG.Stop then
+            riseAG:Stop()
+        end
+        self.root:Hide()
+        if wasShown and not silent then
+            UI.PlayChromeSound("IG_MAINMENU_CLOSE")
+        end
+    end
+end
+
+function PanelMixin:Open(forceShow, silent)
     if self.floating then
-        if forceShow then
-            self.root:Show()
+        local wasShown = self.root:IsShown()
+        local wantShow = forceShow and true or (not wasShown)
+        if wantShow then
+            UI.RiseFrame(self.root, {
+                fromAlpha = 0.0,
+                toAlpha   = 1.0,
+                duration  = 0.12,
+                smoothing = "OUT",
+                force     = not wasShown,
+            })
+            if not wasShown and not silent then
+                UI.PlayChromeSound("IG_MAINMENU_OPEN")
+            end
         else
-            self.root:SetShown(not self.root:IsShown())
+            self:Close(silent)
         end
         return
     end

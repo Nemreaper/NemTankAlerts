@@ -36,7 +36,11 @@ Gate.CLASSES = {
 }
 
 local function IsSecret(value)
-    return issecretvalue ~= nil and issecretvalue(value) == true
+    if type(issecretvalue) ~= "function" then return true end
+    local ok, result = pcall(issecretvalue, value)
+    if not ok then return true end
+    if result == false then return false end
+    return true
 end
 
 local function Num(value)

@@ -2,6 +2,20 @@
 
 ---
 
+## v12.1.18 — December 20, 2026
+
+### Spec Alerts, Overrides & 11-Locale Voice Audio
+
+- **New Retail and WoW Forever tank alerts with 11-locale voice cues.** Added Retail `<=60s` alerts for `Fiery Brand`, `Soul Carver`, `Sigil of Spite`, `Reaver's Glaive`, `Sundering Roar`, `Bristling Fur`, and opt-in `Spell Reflection` and `Anti-Magic Shell`, plus WoW Forever alerts for `Enrage`, `Bloodrage`, and `Swift Judgement` — all with dedicated ElevenLabs voice audio across all 11 supported locales.
+- **Spell override and pruned-spell updates.** Improved override tracking for `Vampiric Strike`, `Thunder Blast`, `Hammer of Wrath`, Brewmaster `Empty the Cellar`, and `Divine Toll` (replacing pruned `Eye of Tyr` and `Hammer of Light`).
+- **Two-charge defensive and secret-charge latch fixes.** Hardened 2-charge defensive and Mythic+ secret-charge latch behavior for `Shield Block`, `Immolation Aura`, `Sigil of Flame`, and `Judgment` cap mode.
+- **Resource cap buffers and WoW Forever Prot Paladin grouping.** Added Blood Death Knight `5/6` Rune pre-cap and Protection Paladin `0/1` Holy Power cap buffers, plus WoW Forever Protection Paladin `exclusiveGroup` coordination.
+
+### Audio Coordination, Controls & UI Polish
+
+- **4-addon voice coordination and pull/world audio controls.** Added cross-suite 4-addon voice coordination, **Mute Already-Ready Spells on Pull**, visual-first sub-10s fillers, **Disable in Town**, and **Mute Voice in Solo World**.
+- **HUD and options polish.** Updated to phase-locked `NemFramework` breathing, mover, and preview motion, added drop shadow and loadout pills, and integrated the built-in bounded DEFLATE profile importer.
+
 ## v12.1.17 — December 19, 2026
 
 ### Reliability, Suppression & Localization Fixes
