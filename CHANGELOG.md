@@ -2,6 +2,12 @@
 
 ---
 
+## v12.1.19 — December 22, 2026
+
+### Hot-Path Performance
+
+- **Reduced per-event string and table allocations in combat.** Cached per-event diagnostic labels on the event dispatcher, guarded `PerfStop` calls when profiling is inactive, and reused a 6-field `CooldownEventScope` scratch table across cooldown events.
+
 ## v12.1.18 — December 20, 2026
 
 ### Spec Alerts, Overrides & 11-Locale Voice Audio

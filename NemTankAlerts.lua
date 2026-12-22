@@ -10,7 +10,7 @@ _G.NemTankAlerts = NTA
 ns.NTA = NTA
 NTA.UI = UI
 
-local NTA_VERSION = "12.1.18"
+local NTA_VERSION = "12.1.19"
 local NTA_MEDIA = "Interface\\AddOns\\NemTankAlerts\\Media\\"
 local NTA_FOREVER_MEDIA = "Interface\\AddOns\\NemTankAlerts\\Forever\\Media\\"
 local NTA_FONTS = "Interface\\AddOns\\NemTankAlerts\\Fonts\\"
@@ -1423,6 +1423,8 @@ end
 
 local internal = {
     pullMuteGrace = 2.0,
+    eventLabels = {},
+    cooldownScopeBuf = {},
 }
 
 function internal.IsVariantUsable(spellID)
@@ -2439,11 +2441,14 @@ local function CooldownEventScope(spellID, baseSpellID, category, recovery)
     local base, baseKnown = EventNumber(baseSpellID)
     local cat, categoryKnown = EventNumber(category)
     local startRecovery, recoveryKnown = EventNumber(recovery)
-    return {
-        all = spellKnown and spell == nil,
-        spellID = spell, baseSpellID = base, category = cat, recovery = startRecovery,
-        known = spellKnown and baseKnown and categoryKnown and recoveryKnown,
-    }
+    local scope = internal.cooldownScopeBuf
+    scope.all = spellKnown and spell == nil
+    scope.spellID = spell
+    scope.baseSpellID = base
+    scope.category = cat
+    scope.recovery = startRecovery
+    scope.known = spellKnown and baseKnown and categoryKnown and recoveryKnown
+    return scope
 end
 
 local function EventMatchesAlert(alert, spellID)
@@ -5003,9 +5008,14 @@ for _, event in ipairs({
 
 eventFrame:SetScript("OnEvent", function(_, event, ...)
     local started = PerfStart()
-    SafeCall("event:" .. tostring(event), HandleEvent, event, ...)
+    local label = type(event) == "string" and internal.eventLabels[event] or nil
+    if not label then
+        label = "event:" .. tostring(event)
+        if type(event) == "string" then internal.eventLabels[event] = label end
+    end
+    SafeCall(label, HandleEvent, event, ...)
     diagnosticRead, diagnosticEventPayload = nil, nil
-    PerfStop("event:" .. tostring(event), started)
+    if started then PerfStop(label, started) end
 end)
 
 local PRIMARY_COMMAND = "/nta"
