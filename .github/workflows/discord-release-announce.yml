@@ -18,7 +18,7 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_RELEASES_WEBHOOK_URL }}
           ADDON_DISPLAY_NAME: "Nem: Tank Alerts"
           CURSEFORGE_URL: "https://www.curseforge.com/wow/addons/nem-tank-alerts"
-          ICON_URL: "https://media.forgecdn.net/avatars/thumbnails/2299/912/256/256/639328098634765431.png"
+          ICON_URL: "https://media.forgecdn.net/avatars/2330/744/639335853146028480.png"
           SLASH_CMD: "/nta"
         run: |
           set -euo pipefail
@@ -67,7 +67,7 @@ jobs:
               desc = cut.rstrip() + "\n…"
 
           embed = {
-              "color": 16738816,
+              "color": 3050495,
               "title": f"{display_name} {tag_name} Released",
               "url": curseforge_url,
               "description": desc,
