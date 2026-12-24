@@ -23,7 +23,7 @@ UI.H_SPACING = 20
 -- Dynamic media resolution so NemFramework.lua stays 100% byte-identical across all 5 Nem addons
 local MEDIA_PREFIX = (type(ADDON_NAME) == "string" and ADDON_NAME ~= "")
     and ("Interface\\AddOns\\" .. ADDON_NAME .. "\\Media\\")
-    or "Interface\\AddOns\\NemPetAlerts\\Media\\"
+    or "Interface\\AddOns\\NemAddon\\Media\\"
 local KIT_TEXTURE         = MEDIA_PREFIX .. "nem-kit"
 local SHADOW_TEXTURE      = MEDIA_PREFIX .. "nem-shadow"
 local GRAIN_TEXTURE       = MEDIA_PREFIX .. "nem-grain"

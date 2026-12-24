@@ -2,6 +2,14 @@
 
 ---
 
+## v12.1.20 — December 23, 2026
+
+### Performance, Diagnostics & Polish
+
+- **Eliminated combat hot-path garbage collection allocations.** Reused evaluation, cooldown-read, and render scratch structures and removed per-event closures on cooldown and resource updates, cutting steady-state combat memory churn while preserving secret-value and re-entrancy safety.
+- **Hardened `/nemdiag` diagnostics formatting (Rev 3).** Safely coerces non-string and non-number log arguments under Lua 5.1 and guards `canaccessvalue` on format strings and stringified text so restricted combat values cannot trigger diagnostic Lua errors.
+- **AddOn list categorization, icon refresh & version formatting.** Added `Category-enUS: Combat` to Retail and WoW Forever TOCs so Nem: Tank Alerts groups under Combat in the AddOn List, updated the addon icon (`Media/logo.tga`) to the recolored V4A version, and normalized version string formatting across the options header and diagnostics.
+
 ## v12.1.19 — December 22, 2026
 
 ### Hot-Path Performance

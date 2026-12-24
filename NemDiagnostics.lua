@@ -5,7 +5,7 @@
 -- session across all of them. Keep the copies in sync when editing.
 
 local DIAG_VERSION  = 3   -- Version 3 adds source-owned alert snapshot providers
-local DIAG_REVISION = 2   -- Revision 2 hardens secret-value, identity, and unit-event guards
+local DIAG_REVISION = 3   -- Revision 3 normalizes non-string/non-number FormatLog args for Lua 5.1
 
 local existing = _G.NemDiagnostics
 if existing and ((existing.version or 0) > DIAG_VERSION
@@ -47,13 +47,18 @@ end
 local function SafeText(value, fallback)
     if IsSecret(value) then return fallback end
     local canAccess = _G.canaccessvalue
-    if type(canAccess) == "function" then
+    local hasAccessFn = type(canAccess) == "function"
+    if hasAccessFn then
         local okAccess, accessible = pcall(canAccess, value)
         if not okAccess or accessible ~= true then return fallback end
     end
     if value == nil then return fallback end
     local okText, text = pcall(tostring, value)
     if not okText or IsSecret(text) or text == nil then return fallback end
+    if hasAccessFn then
+        local okTextAccess, textAccessible = pcall(canAccess, text)
+        if not okTextAccess or textAccessible ~= true then return fallback end
+    end
     return text
 end
 
@@ -77,26 +82,41 @@ end
 
 local function FormatLog(fmt, ...)
     if IsSecret(fmt) then return "<restricted format>" end
+    local canAccess = _G.canaccessvalue
+    local hasAccessFn = type(canAccess) == "function"
+    if hasAccessFn then
+        local okFmt, fmtAccessible = pcall(canAccess, fmt)
+        if not okFmt or fmtAccessible ~= true then
+            return "<restricted format>"
+        end
+    end
     local n = select("#", ...)
     if n == 0 then
         return SafeText(fmt, "<restricted format>")
     end
     local args = {}
-    local canAccess = _G.canaccessvalue
-    local hasAccessFn = type(canAccess) == "function"
     for i = 1, n do
         local v = select(i, ...)
-        if IsSecret(v) then
-            args[i] = "<restricted>"
-        elseif hasAccessFn then
+        local restricted = IsSecret(v)
+        if not restricted and hasAccessFn then
             local okAccess, accessible = pcall(canAccess, v)
-            if okAccess and accessible == true then
-                args[i] = v
-            else
-                args[i] = "<restricted>"
+            if not okAccess or accessible ~= true then
+                restricted = true
             end
+        end
+        if restricted then
+            args[i] = "<restricted>"
+        elseif v == nil then
+            args[i] = "nil"
         else
-            args[i] = v
+            local tv = type(v)
+            if tv == "string" or tv == "number" then
+                args[i] = v
+            elseif tv == "boolean" then
+                args[i] = v and "true" or "false"
+            else
+                args[i] = SafeText(v, "<restricted>")
+            end
         end
     end
     local ok, msg = pcall(string_format, fmt, table_unpack(args, 1, n))
