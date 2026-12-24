@@ -2,6 +2,20 @@
 
 ---
 
+## v12.1.21 — December 24, 2026
+
+### Cooldown Reliability & Combat State Fixes
+
+- **Recovered ended cooldowns and proc resets during active GCDs.** Spells whose observed non-GCD cooldown finishes or resets via a proc while masked by an active global cooldown (`isOnGCD`) now fire ready alerts immediately instead of stalling until the GCD ends.
+- **Fixed Hammer of Light repeat override windows.** Clearing the consumed-window marker once the override expires ensures back-to-back Hammer of Light proc windows alert reliably instead of staying suppressed.
+- **Fixed Mute Already-Ready Spells on Pull across inter-pull cooldown expiries.** Spells that were on cooldown when leaving combat now track their expiry time out of combat, so spells that finish cooling down before the next pull are properly muted on pull instead of firing a stale voice cue.
+- **Refreshed combat state across zoning and loading screens.** `PLAYER_ENTERING_WORLD` now reconciles live combat lockdown state and runs combat-exit cleanup if combat ended across a zone transition.
+
+### Performance & Memory Efficiency
+
+- **Further reduced combat hot-path garbage collection in Retail and WoW Forever.** Eliminated per-event closures and reused cooldown timestamp records in WoW Forever usable-spell tracking, gated `SPELL_UPDATE_COOLDOWN` diagnostic formatting to active verbose traces, isolated scratch tables against re-entrant evaluations, and switched spell name lookups to lightweight `C_Spell.GetSpellName`.
+- **Skipped redundant UI work during combat.** Early-skips no-op combat events before full alert evaluation, caches HUD row anchor, font, text, and color state to avoid redundant frame updates, and skips options panel refreshes while the options window is hidden.
+
 ## v12.1.20 — December 23, 2026
 
 ### Performance, Diagnostics & Polish

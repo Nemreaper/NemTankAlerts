@@ -10,7 +10,7 @@ _G.NemTankAlerts = NTA
 ns.NTA = NTA
 NTA.UI = UI
 
-local NTA_VERSION = "v12.1.20"
+local NTA_VERSION = "v12.1.21"
 local NTA_MEDIA = "Interface\\AddOns\\NemTankAlerts\\Media\\"
 local NTA_FOREVER_MEDIA = "Interface\\AddOns\\NemTankAlerts\\Forever\\Media\\"
 local NTA_FONTS = "Interface\\AddOns\\NemTankAlerts\\Fonts\\"
@@ -58,6 +58,14 @@ local hot = {
     suppressedRising = {},
     renderActive = {},
     renderShown = {},
+    earlySkipReasons = {
+        cooldown = true,
+        charges = true,
+        power = true,
+        runes = true,
+        usable = true,
+        ["override-slot"] = true,
+    },
 }
 
 function hot.IndexField(record, key)
@@ -975,9 +983,11 @@ local state = {
     resolvedSpellIDs = {},
     chargeMaximums = {},
     provenExpiries = {},
+    coolingSpell = {},
     ownCastReadyCharge = {},
     pullMutePending = {},
     oocLastResults = {},
+    oocReadyAt = {},
     exclusiveSuppressed = {},
     overrideWindows = {},
     wakeGeneration = 0,
@@ -1007,7 +1017,9 @@ local function DiagnosticScalar(value)
     return kind
 end
 
-local function DiagnosticsActive()
+local function DiagnosticsTraceActive()
+    local nd = _G.NemDiagnostics
+    if type(nd) ~= "table" or nd.active ~= true or nd.verbose ~= true then return false end
     if not diag or type(diag.IsActive) ~= "function" then return false end
     local ok, active = pcall(diag.IsActive, diag)
     return ok and active == true
@@ -1110,7 +1122,22 @@ local function RequestSpellNameLoad(spellID)
 end
 
 local function SafeSpellName(spellID)
-    if not C_Spell or type(C_Spell.GetSpellInfo) ~= "function" then return nil end
+    if not C_Spell then return nil end
+    if type(C_Spell.GetSpellName) == "function" then
+        local ok, name = pcall(C_Spell.GetSpellName, spellID)
+        if not ok or IsSecret(name) then
+            RequestSpellNameLoad(spellID)
+            return nil
+        end
+        local plain = PlainString(name)
+        if plain and plain ~= "" then
+            pendingSpellLoads[spellID] = nil
+            return plain
+        end
+        RequestSpellNameLoad(spellID)
+        return nil
+    end
+    if type(C_Spell.GetSpellInfo) ~= "function" then return nil end
     local ok, info = pcall(C_Spell.GetSpellInfo, spellID)
     if not ok or IsSecret(info) then
         RequestSpellNameLoad(spellID)
@@ -1183,7 +1210,7 @@ local function ReadRawCooldown(spellID, cooldownEvent, out)
     CaptureReadRecord(spellID, "cooldown", ok, info)
     if not ok or IsSecret(info) or info == nil then return nil, "cooldown-record-unknown" end
 
-    out = out or hot.rawCooldown
+    out = out or (hot.evalDepth > 1 and {} or hot.rawCooldown)
     local enabledValue, enabledKnown = SafeField(info, "isEnabled")
     if not enabledKnown then return nil, "cooldown-enabled-unknown" end
     local enabled = PlainBoolean(enabledValue)
@@ -1277,7 +1304,7 @@ end
 
 local function SameAsGlobalCooldown(raw)
     if not raw or not raw.total or raw.total <= 0 or raw.total > 2 then return false end
-    local gcd = ReadRawCooldown(GCD_SPELL_ID, nil, hot.gcdCooldown)
+    local gcd = ReadRawCooldown(GCD_SPELL_ID, nil, hot.evalDepth > 1 and {} or hot.gcdCooldown)
     if not gcd or gcd.ready or not gcd.total then return false end
     if math_abs(raw.total - gcd.total) > 0.05 then return false end
     if raw.start and gcd.start and math_abs(raw.start - gcd.start) <= 0.05 then return true end
@@ -1299,34 +1326,44 @@ function hot.ProvenExpiryElapsed(id, spellID, retainGCD, externalProvenAt, now)
     return at ~= nil and now ~= nil and now >= at
 end
 
--- GCD is continuity evidence only, never a new ability-ready observation.
--- Exception: an independently observed non-GCD cooldown for this exact
--- spell that has already elapsed proves readiness across chained GCDs.
+-- GCD is continuity evidence only, never a new ability-ready observation,
+-- except when an observed non-GCD cooldown for this exact spell either ends
+-- while masked by a GCD (`isOnGCD=true`) or has an elapsed proven expiry.
 function hot.RetainGCD(id, spellID, retainGCD, externalProvenAt, now, decision)
     if retainGCD ~= false and state.resolvedSpellIDs[id] == spellID and state.results[id] == true then
         return true, nil, decision
     end
     if hot.ProvenExpiryElapsed(id, spellID, retainGCD, externalProvenAt, now) then
+        state.coolingSpell[id] = nil
         return true, nil, "cooldown-proven-expiry"
     end
     return nil, nil, decision
 end
 
 local function ReadAbilityCooldown(alert, spellID, cooldownEvent, retainGCD, externalProvenAt)
-    local raw, decision = ReadRawCooldown(spellID, cooldownEvent, hot.rawCooldown)
+    local raw, decision = ReadRawCooldown(spellID, cooldownEvent, hot.evalDepth > 1 and {} or hot.rawCooldown)
     if not raw then return nil, nil, decision end
     local id = alert.storageID
     local now = SafeNow()
-    if raw.gcd then return hot.RetainGCD(id, spellID, retainGCD, externalProvenAt, now, decision) end
+    if raw.gcd then
+        if retainGCD ~= false and state.coolingSpell[id] == spellID then
+            state.coolingSpell[id] = nil
+            state.provenExpiries[id] = nil
+            return true, nil, "cooldown-ended-in-gcd"
+        end
+        return hot.RetainGCD(id, spellID, retainGCD, externalProvenAt, now, decision)
+    end
     if diagnosticRead then
         diagnosticRead.cooldownTotal, diagnosticRead.cooldownRemaining = raw.total, raw.remaining
     end
     if raw.disabled then
         state.provenExpiries[id] = nil
+        state.coolingSpell[id] = nil
         return false, nil, decision
     end
     if raw.total and raw.total > MAX_SELECTED_COOLDOWN + 0.05 then
         state.provenExpiries[id] = nil
+        state.coolingSpell[id] = nil
         DiagLog("safety", "%s live cooldown %.2f exceeds 60s", alert.storageID, raw.total)
         return nil, raw.wakeAt, "cooldown-over-limit"
     end
@@ -1336,6 +1373,7 @@ local function ReadAbilityCooldown(alert, spellID, cooldownEvent, retainGCD, ext
         if SameAsGlobalCooldown(raw) then
             return hot.RetainGCD(id, spellID, retainGCD, externalProvenAt, now, "cooldown-gcd-math")
         elseif hot.ProvenExpiryElapsed(id, spellID, retainGCD, externalProvenAt, now) then
+            state.coolingSpell[id] = nil
             return true, nil, "cooldown-proven-expiry"
         else
             -- A short readable duration can be GCD residue. UNKNOWN avoids a false falling
@@ -1352,16 +1390,20 @@ local function ReadAbilityCooldown(alert, spellID, cooldownEvent, retainGCD, ext
 
     if ready then
         state.provenExpiries[id] = nil
-    elseif raw.wakeAt then
-        local expiry = state.provenExpiries[id]
-        if expiry then
-            expiry.spellID = spellID
-            expiry.at = raw.wakeAt
-        else
-            state.provenExpiries[id] = { spellID = spellID, at = raw.wakeAt }
-        end
+        state.coolingSpell[id] = nil
     else
-        state.provenExpiries[id] = nil
+        state.coolingSpell[id] = spellID
+        if raw.wakeAt then
+            local expiry = state.provenExpiries[id]
+            if expiry then
+                expiry.spellID = spellID
+                expiry.at = raw.wakeAt
+            else
+                state.provenExpiries[id] = { spellID = spellID, at = raw.wakeAt }
+            end
+        else
+            state.provenExpiries[id] = nil
+        end
     end
     return ready and true or false, raw.wakeAt, decision
 end
@@ -1441,6 +1483,7 @@ local function ReadChargeAbility(alert, spellID, cooldownEvent, reason)
         return ReadAbilityCooldown(alert, spellID, cooldownEvent, previousMaximum == 1)
     end
     state.provenExpiries[id] = nil
+    state.coolingSpell[id] = nil
 
     local durationValue, durationKnown = SafeField(info, "cooldownDuration")
     local wakeAt = durationKnown and ChargeWakeAt(info, durationValue) or nil
@@ -1575,6 +1618,8 @@ local function EvaluateAbility(alert, cooldownEvent, reason)
             return true, windowEnd, spellID, "override-window", retained
         end
         return value, wakeAt, spellID, decision, retained
+    elseif state.overrideWindows[alert.storageID] == -1 then
+        state.overrideWindows[alert.storageID] = nil
     end
     local value, wakeAt, decision, retained
     if alert.usesCharges then value, wakeAt, decision, retained = ReadChargeAbility(alert, spellID, cooldownEvent, reason)
@@ -2369,6 +2414,14 @@ function NTA:ApplyDisplaySettings()
         row.textFS:SetShadowOffset(1, -1)
         row:ClearAllPoints()
         row:SetPoint("CENTER", displayFrame, "CENTER", 0, ResolveAlertY(row.module, row.alert) * scale)
+        row._cachedAnchorY = nil
+        row._cachedFontPath = nil
+        row._cachedFontSize = nil
+        row._cachedFontOutline = nil
+        row._cachedText = nil
+        row._cachedColorR = nil
+        row._cachedColorG = nil
+        row._cachedColorB = nil
     end
     ApplyFlash(true)
 end
@@ -2384,6 +2437,7 @@ function NTA:ClearActiveAlerts()
     Wipe(state.chargeMaximums)
     Wipe(state.resolvedSpellIDs)
     Wipe(state.provenExpiries)
+    Wipe(state.coolingSpell)
     Wipe(state.ownCastReadyCharge)
     Wipe(state.pullMutePending)
     Wipe(state.exclusiveSuppressed)
@@ -2499,6 +2553,7 @@ local function RenderResults(module, results, useScratch)
 
     local fontPath = ResolveFontPath(db.fontName)
     local fontSize = math_floor(Clamp(db.fontSize, 1, 100, 25) + 0.5)
+    local fontOutline = db.fontOutline or "OUTLINE"
     local scale = fontSize / 25
     for _, result in ipairs(active) do
         local alert = result.alert
@@ -2510,15 +2565,33 @@ local function RenderResults(module, results, useScratch)
         if displayFrame and displayFrame.breathGroup then
             displayFrame.breathGroup:AttachRow(row, tier)
         end
-        row:ClearAllPoints()
-        row:SetPoint("CENTER", displayFrame, "CENTER", 0, ResolveAlertY(module, alert) * scale)
-        UI.ApplyFont(row.textFS, fontPath, fontSize, db.fontOutline or "OUTLINE")
-        row.textFS:SetShadowColor(0, 0, 0, 0.88)
-        row.textFS:SetShadowOffset(1, -1)
-        row.textFS:SetText(GetAlertText(module, alert, result.spellID))
+        local anchorY = ResolveAlertY(module, alert) * scale
+        if row._cachedAnchorY ~= anchorY then
+            row:ClearAllPoints()
+            row:SetPoint("CENTER", displayFrame, "CENTER", 0, anchorY)
+            row._cachedAnchorY = anchorY
+        end
+        if row._cachedFontPath ~= fontPath or row._cachedFontSize ~= fontSize or row._cachedFontOutline ~= fontOutline then
+            UI.ApplyFont(row.textFS, fontPath, fontSize, fontOutline)
+            row.textFS:SetShadowColor(0, 0, 0, 0.88)
+            row.textFS:SetShadowOffset(1, -1)
+            row._cachedFontPath = fontPath
+            row._cachedFontSize = fontSize
+            row._cachedFontOutline = fontOutline
+        end
+        local text = GetAlertText(module, alert, result.spellID)
+        if row._cachedText ~= text then
+            row.textFS:SetText(text)
+            row._cachedText = text
+        end
         local color = cfg.color or alert.defaultColor or hot.defaultColor
         local cr, cg, cb = Clamp(color.r, 0, 1, 1), Clamp(color.g, 0, 1, 1), Clamp(color.b, 0, 1, 1)
-        row.textFS:SetTextColor(cr, cg, cb)
+        if row._cachedColorR ~= cr or row._cachedColorG ~= cg or row._cachedColorB ~= cb then
+            row.textFS:SetTextColor(cr, cg, cb)
+            row._cachedColorR = cr
+            row._cachedColorG = cg
+            row._cachedColorB = cb
+        end
         UI.RiseFrame(row, hot.emptyOpts)
         if (not wasShown or wasDissolving) and tier >= NTA.VOICE_PRIO_CRITICAL and db.flash ~= false then
             internal.PlayRowGleam(row, cr, cg, cb)
@@ -2610,7 +2683,7 @@ local function CooldownEventScope(spellID, baseSpellID, category, recovery)
     local base, baseKnown = EventNumber(baseSpellID)
     local cat, categoryKnown = EventNumber(category)
     local startRecovery, recoveryKnown = EventNumber(recovery)
-    local scope = internal.cooldownScopeBuf
+    local scope = hot.evalDepth > 0 and {} or internal.cooldownScopeBuf
     scope.all = spellKnown and spell == nil
     scope.spellID = spell
     scope.baseSpellID = base
@@ -2705,7 +2778,7 @@ local function EvaluateCurrentSpec(self, reason, context, useScratch)
     local started = PerfStart()
     local module = state.activeModule
     diagnosticRead = nil
-    local tracing = DiagnosticsActive()
+    local tracing = DiagnosticsTraceActive()
     if not tracing then
         Wipe(state.readDiagnostics)
         Wipe(state.readSignatures)
@@ -2737,6 +2810,26 @@ local function EvaluateCurrentSpec(self, reason, context, useScratch)
     local resumingFromContext = state.contextSuppressed == true
     state.contextSuppressed = false
 
+    local now = SafeNow()
+    if hot.earlySkipReasons[reason] and not resumingFromContext and not hiddenOutOfCombat and state.inCombat == true then
+        local anyWork = false
+        for _, alert in ipairs(module.alerts) do
+            local id = alert.storageID
+            local cfg = self:GetAlertConfig(module, alert)
+            if cfg.enabled == false then
+                if state.results[id] ~= false then anyWork = true; break end
+            else
+                if SelectAlertObservation(alert, reason, context, now) then anyWork = true; break end
+                local wakeAt = state.knownWakes[id]
+                if wakeAt and now and wakeAt <= now then anyWork = true; break end
+            end
+        end
+        if not anyWork then
+            PerfStop("evaluate:noop", started)
+            return
+        end
+    end
+
     local results = useScratch and Wipe(hot.results) or {}
     local rising = useScratch and Wipe(hot.rising) or {}
     local resultPool = useScratch and hot.resultPool or nil
@@ -2746,7 +2839,6 @@ local function EvaluateCurrentSpec(self, reason, context, useScratch)
     -- exception is not evidence of a false edge for already announced alerts.
     local latchUpdates = useScratch and Wipe(hot.latchUpdates) or {}
     local hasExclusive = false
-    local now = SafeNow()
     -- Keep event-observed deadlines through unreadable updates. Expiry callbacks
     -- may consume them, but cannot discover deadlines and rearm themselves.
     for order, alert in ipairs(module.alerts) do
@@ -2773,6 +2865,7 @@ local function EvaluateCurrentSpec(self, reason, context, useScratch)
             spellID, wakeAt = nil, nil
             state.chargeMaximums[id] = nil
             state.provenExpiries[id] = nil
+            state.coolingSpell[id] = nil
             if alert.kind == "ledger" then state.ledger[alert.spellID] = nil end
         elseif observe then
             value, wakeAt, spellID, decision, retained = EvaluateAlert(alert, cooldownEvent, reason, cfg)
@@ -2785,6 +2878,7 @@ local function EvaluateCurrentSpec(self, reason, context, useScratch)
         if cfg.enabled == false or (value == false and not spellID)
             or (spellID and previousSpellID and spellID ~= previousSpellID) then
             state.provenExpiries[id] = nil
+            if state.coolingSpell[id] ~= spellID then state.coolingSpell[id] = nil end
         end
         if cfg.enabled == false or (value == true and decision ~= "override-window") or (value == false and not spellID)
             or (spellID and previousSpellID and spellID ~= previousSpellID) then
@@ -2947,7 +3041,9 @@ local function EvaluateCurrentSpec(self, reason, context, useScratch)
         -- so E1 muteReadyOnPull never mis-arms on spells already proven on CD OOC.
         for _, res in ipairs(results) do
             if res.value ~= nil then
-                state.oocLastResults[res.alert.storageID] = res.value
+                local id = res.alert.storageID
+                state.oocLastResults[id] = res.value
+                state.oocReadyAt[id] = state.knownWakes[id]
             end
         end
         -- Real source events can establish a falling edge between pulls. They
@@ -3066,9 +3162,10 @@ local function RecordOwnCast(spellID)
         if alert.kind ~= "ability" then return false end
         -- A known consuming cast also ends prior ready/GCD continuity. The
         -- following event read may still prove a real refund/reset immediately.
-        state.results[alert.storageID], state.knownWakes[alert.storageID], state.provenExpiries[alert.storageID] = nil, nil, nil
+        state.results[alert.storageID], state.knownWakes[alert.storageID], state.provenExpiries[alert.storageID], state.coolingSpell[alert.storageID] = nil, nil, nil, nil
         state.pullMutePending[alert.storageID] = nil
         state.oocLastResults[alert.storageID] = nil
+        state.oocReadyAt[alert.storageID] = nil
         if alert.usesCharges and alert.chargeMode == "ready" then
             state.ownCastReadyCharge[alert.storageID] = true
         end
@@ -3118,12 +3215,14 @@ local function ActivateSpecID(specID)
         if old ~= module then
             state.contextSuppressed = false
             Wipe(state.oocLastResults)
+            Wipe(state.oocReadyAt)
             ResetLatches(old, false)
             ResetLatches(module, false)
             state.activationTime = SafeNow() or 0
             NTA:ApplyDisplaySettings()
         end
-        if NTA.panel and NTA.panel.onShow and not state.inCombat then
+        if NTA.panel and NTA.panel.onShow and NTA.panel.root and NTA.panel.root.IsShown
+            and NTA.panel.root:IsShown() and not state.inCombat then
             SafeCall("options:rebuild", NTA.panel.onShow)
         end
     end
@@ -3231,6 +3330,7 @@ function NTA:RestoreDefaults()
         end
     end
     Wipe(state.oocLastResults)
+    Wipe(state.oocReadyAt)
     ResetLatches(module, false)
     self:ApplyDisplaySettings()
     self:ClearActiveAlerts()
@@ -4777,11 +4877,7 @@ function NTA:BuildOptionsPanel()
 end
 
 function NTA:OpenOptions()
-    local inCombat
-    if type(InCombatLockdown) == "function" then
-        local ok, value = pcall(InCombatLockdown)
-        if ok then inCombat = PlainBoolean(value) end
-    end
+    local inCombat = internal.ReadCombatState()
     if inCombat ~= false then Msg(L["Can't open options during combat."]); return end
     local panel = self:BuildOptionsPanel()
     if panel then
@@ -5012,6 +5108,22 @@ local function EvaluateSourceEvent(reason, context)
     NTA:EvaluateCurrentSpec(reason, context)
 end
 
+function internal.ReadCombatState()
+    if type(InCombatLockdown) ~= "function" then return nil end
+    local ok, value = pcall(InCombatLockdown)
+    if not ok then return nil end
+    return PlainBoolean(value)
+end
+
+function internal.OnCombatEnded()
+    state.inCombat = false
+    voice.combatStart = 0
+    voice.combatStartUsed = false
+    Wipe(state.pullMutePending)
+    Wipe(state.ledger)
+    CancelWake()
+end
+
 function NTA:OnLogin()
     if _G.NemDiagnostics and type(_G.NemDiagnostics.RegisterSource) == "function" then
         diag = _G.NemDiagnostics:RegisterSource("NemTankAlerts", NTA_VERSION, "nta")
@@ -5021,11 +5133,7 @@ function NTA:OnLogin()
     end
     if self.profileEnvelopeRepaired then DiagLog("profile", "repaired malformed profile envelope during initialization") end
     if self.charKeyUnresolved then DiagLog("profile", "character key unreadable; profile binding kept in memory") end
-    state.inCombat = nil
-    if type(InCombatLockdown) == "function" then
-        local ok, value = pcall(InCombatLockdown)
-        if ok then state.inCombat = PlainBoolean(value) end
-    end
+    state.inCombat = internal.ReadCombatState()
     state.activationTime = SafeNow() or 0
     ReadPlayerDeathState()
     NTA:CreateDisplayFrame()
@@ -5043,7 +5151,7 @@ end
 
 local function HandleEvent(event, ...)
     diagnosticEventPayload = nil
-    if event == "SPELL_UPDATE_COOLDOWN" and DiagnosticsActive() then
+    if event == "SPELL_UPDATE_COOLDOWN" and DiagnosticsTraceActive() then
         local spellID, baseSpellID, category, startRecoveryCategory = ...
         diagnosticEventPayload = string_format("spell=%s base=%s category=%s recovery=%s",
             DiagnosticScalar(spellID), DiagnosticScalar(baseSpellID), DiagnosticScalar(category), DiagnosticScalar(startRecoveryCategory))
@@ -5063,6 +5171,15 @@ local function HandleEvent(event, ...)
 
     if event == "PLAYER_ENTERING_WORLD" then
         state.inPetBattle = false
+        local wasInCombat = state.inCombat
+        local nowInCombat = internal.ReadCombatState()
+        if nowInCombat ~= nil then
+            if wasInCombat == true and nowInCombat == false then
+                internal.OnCombatEnded()
+            else
+                state.inCombat = nowInCombat
+            end
+        end
         ReadPlayerDeathState()
         NTA:ActivateCurrentSpec()
     elseif event == "PLAYER_DEAD" then
@@ -5070,6 +5187,7 @@ local function HandleEvent(event, ...)
         state.lifeRecoveryPending = false
         state.contextSuppressed = false
         Wipe(state.oocLastResults)
+        Wipe(state.oocReadyAt)
         StopRuntimePresentation()
         NTA:EvaluateCurrentSpec("death")
     elseif event == "PLAYER_ALIVE" or event == "PLAYER_UNGHOST" then
@@ -5084,27 +5202,27 @@ local function HandleEvent(event, ...)
         NTA:ActivateCurrentSpec()
     elseif event == "PLAYER_REGEN_DISABLED" then
         state.inCombat = true
-        voice.combatStart = SafeNow() or 0
+        local now = SafeNow()
+        voice.combatStart = now or 0
         voice.combatStartUsed = false
         Wipe(state.pullMutePending)
         if NTA.db and NTA.db.muteReadyOnPull ~= false and state.activeModule then
             for _, alert in ipairs(state.activeModule.alerts) do
                 local id = alert.storageID
+                local oocReadyAt = state.oocReadyAt[id]
+                local oocProvenOnCD = state.oocLastResults[id] == false
+                    and (not oocReadyAt or not now or now < oocReadyAt)
                 if not peerVoice.isPullMuteExempt(alert)
-                    and state.results[id] ~= false and state.oocLastResults[id] ~= false then
+                    and state.results[id] ~= false and not oocProvenOnCD then
                     state.pullMutePending[id] = true
                 end
             end
         end
         Wipe(state.oocLastResults)
+        Wipe(state.oocReadyAt)
         EvaluateSourceEvent("combat-start")
     elseif event == "PLAYER_REGEN_ENABLED" then
-        state.inCombat = false
-        voice.combatStart = 0
-        voice.combatStartUsed = false
-        Wipe(state.pullMutePending)
-        Wipe(state.ledger)
-        CancelWake()
+        internal.OnCombatEnded()
         if specReadDegraded then NTA:ActivateCurrentSpec() end
         EvaluateSourceEvent("combat-end")
     elseif event == "UNIT_POWER_UPDATE" or event == "UNIT_MAXPOWER" then
@@ -5139,7 +5257,7 @@ local function HandleEvent(event, ...)
             for _, alert in ipairs(state.activeModule.alerts) do
                 if alert.kind ~= "power" then
                     local id = alert.storageID
-                    state.results[id], state.resolvedSpellIDs[id], state.chargeMaximums[id], state.provenExpiries[id] = nil, nil, nil, nil
+                    state.results[id], state.resolvedSpellIDs[id], state.chargeMaximums[id], state.provenExpiries[id], state.coolingSpell[id] = nil, nil, nil, nil, nil
                 end
             end
             Wipe(state.ledger)
@@ -5175,7 +5293,9 @@ local function HandleEvent(event, ...)
                         if row and row.textFS and row:IsShown() then
                             local sid = state.resolvedSpellIDs[alert.storageID]
                             if AlertDisplaySpellID(alert, sid) == loadedSpellID then
-                                row.textFS:SetText(GetAlertText(module, alert, sid))
+                                local text = GetAlertText(module, alert, sid)
+                                row.textFS:SetText(text)
+                                row._cachedText = text
                             end
                         end
                     end

@@ -174,12 +174,26 @@ end
 -- Last usable answer per alert: true, false or "unknown". Absent until first read.
 local usableCache = {}
 
+local function IndexField(record, key)
+    return record[key]
+end
+
 local function PlainField(record, key, expectedType)
     if IsSecret(record) or type(record) ~= "table" then return nil, false end
-    local ok, value = pcall(function() return record[key] end)
+    local ok, value = pcall(IndexField, record, key)
     if not ok or IsSecret(value) then return nil, false end
     if expectedType and type(value) ~= expectedType then return nil, false end
     return value, true
+end
+
+local function SetCdReadyAt(alert, spellID, at)
+    local cached = cdReadyAt[alert]
+    if cached then
+        cached.spellID = spellID
+        cached.at = at
+    else
+        cdReadyAt[alert] = { spellID = spellID, at = at }
+    end
 end
 
 local function SampleUsableCooldown(alert, spellID, cooldownEvent)
@@ -200,7 +214,7 @@ local function SampleUsableCooldown(alert, spellID, cooldownEvent)
 
     local active, activeKnown = PlainField(info, "isActive", "boolean")
     if activeKnown and active == false then
-        cdReadyAt[alert] = { spellID = spellID, at = 0 }
+        SetCdReadyAt(alert, spellID, 0)
         return
     end
 
@@ -213,7 +227,7 @@ local function SampleUsableCooldown(alert, spellID, cooldownEvent)
     end
     if duration < 0 then return end
     if duration == 0 then
-        cdReadyAt[alert] = { spellID = spellID, at = 0 }
+        SetCdReadyAt(alert, spellID, 0)
         return
     end
     if duration <= 2 and onGCD ~= false and alert.baseCooldown > 2 then
@@ -224,7 +238,7 @@ local function SampleUsableCooldown(alert, spellID, cooldownEvent)
         cdReadyAt[alert] = nil
         return
     end
-    cdReadyAt[alert] = { spellID = spellID, at = startTime + duration }
+    SetCdReadyAt(alert, spellID, startTime + duration)
 end
 
 local function ClearUsableCooldowns(entry)
