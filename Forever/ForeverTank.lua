@@ -4,7 +4,9 @@ if type(NTA) ~= "table" or projectID == nil or projectID ~= camelotID then retur
 
 local addonName, ns = ...
 local Gate = NTA.ForeverGate or (type(ns) == "table" and ns.ForeverGate)
-if type(Gate) ~= "table" then return end
+local CR = type(ns) == "table" and ns.ClientRead
+local L = type(ns) == "table" and ns.L
+if type(Gate) ~= "table" or type(CR) ~= "table" then return end
 
 -- WoW Forever tank modules on the retail engine. The engine reaches this layer through
 -- alert.resolveSpell, which answers (spellID, true), (nil, false) or (nil, nil) from cached
@@ -39,20 +41,9 @@ local FORMS = { bear = true }
 -- strict: C_Spell.IsSpellUsable as is. ignorePower: usable or only short of power.
 local USABLE_MODES = { strict = true, ignorePower = true }
 
-local function IsSecret(value)
-    if type(issecretvalue) ~= "function" then return true end
-    local ok, result = pcall(issecretvalue, value)
-    if not ok then return true end
-    if result == false then return false end
-    return true
-end
-
-local function ReadNumber(fn, ...)
-    if type(fn) ~= "function" then return nil end
-    local ok, value = pcall(fn, ...)
-    if not ok or IsSecret(value) or type(value) ~= "number" then return nil end
-    return value
-end
+local IsSecret = CR.IsSecret
+local ReadNumber = CR.SafeNumberCall
+local ReadRawCooldown = CR.ReadRawCooldown
 
 -- The engine also resolves alerts for display (option labels) outside an evaluation. Only an
 -- evaluation may move the caches the edge checks compare against, or the last-answer record.
@@ -69,12 +60,6 @@ end
 local function Log(fmt, ...)
     local logger = Logger()
     if logger then pcall(logger.Log, logger, "forever", fmt, ...) end
-end
-
-local function Msg(text)
-    if DEFAULT_CHAT_FRAME then
-        DEFAULT_CHAT_FRAME:AddMessage("|cffcd7f32Nem: Tank Alerts:|r " .. tostring(text))
-    end
 end
 
 -- Bear Form and Dire Bear Form use Rage. Cached on form events; unreadable is nil.
@@ -173,18 +158,7 @@ end
 
 -- Last usable answer per alert: true, false or "unknown". Absent until first read.
 local usableCache = {}
-
-local function IndexField(record, key)
-    return record[key]
-end
-
-local function PlainField(record, key, expectedType)
-    if IsSecret(record) or type(record) ~= "table" then return nil, false end
-    local ok, value = pcall(IndexField, record, key)
-    if not ok or IsSecret(value) then return nil, false end
-    if expectedType and type(value) ~= expectedType then return nil, false end
-    return value, true
-end
+local sampleCooldownBuf = {}
 
 local function SetCdReadyAt(alert, spellID, at)
     local cached = cdReadyAt[alert]
@@ -197,48 +171,22 @@ local function SetCdReadyAt(alert, spellID, at)
 end
 
 local function SampleUsableCooldown(alert, spellID, cooldownEvent)
-    if not (C_Spell and type(C_Spell.GetSpellCooldown) == "function") then return end
-    local ok, info = pcall(C_Spell.GetSpellCooldown, spellID)
-    if not ok or IsSecret(info) or type(info) ~= "table" then return end
-
-    local enabled, enabledKnown = PlainField(info, "isEnabled", "boolean")
-    if not enabledKnown then return end
-    if not enabled then cdReadyAt[alert] = nil; return end
-
-    local onGCD
-    if cooldownEvent then
-        local gcd, gcdKnown = PlainField(info, "isOnGCD", "boolean")
-        if gcdKnown then onGCD = gcd end
-        if onGCD == true then return end
-    end
-
-    local active, activeKnown = PlainField(info, "isActive", "boolean")
-    if activeKnown and active == false then
-        SetCdReadyAt(alert, spellID, 0)
+    local raw, decision = ReadRawCooldown(spellID, cooldownEvent, sampleCooldownBuf)
+    if not raw then
+        if decision == "cooldown-start-unknown" then cdReadyAt[alert] = nil end
         return
     end
-
-    local duration, durKnown = PlainField(info, "duration", "number")
-    if not durKnown then
-        if activeKnown and active == true and onGCD == false then
-            cdReadyAt[alert] = nil
-        end
+    if raw.disabled then cdReadyAt[alert] = nil; return end
+    if raw.gcd then return end
+    if raw.total and raw.total > 0 and raw.total <= 2 and not raw.nonGCD and alert.baseCooldown > 2 then
         return
     end
-    if duration < 0 then return end
-    if duration == 0 then
-        SetCdReadyAt(alert, spellID, 0)
+    if raw.ready then SetCdReadyAt(alert, spellID, 0); return end
+    if raw.total == nil or raw.start == nil then
+        if raw.nonGCD or decision == "cooldown-start-unknown" then cdReadyAt[alert] = nil end
         return
     end
-    if duration <= 2 and onGCD ~= false and alert.baseCooldown > 2 then
-        return
-    end
-    local startTime, startKnown = PlainField(info, "startTime", "number")
-    if not startKnown then
-        cdReadyAt[alert] = nil
-        return
-    end
-    SetCdReadyAt(alert, spellID, startTime + duration)
+    SetCdReadyAt(alert, spellID, raw.start + raw.total)
 end
 
 local function ClearUsableCooldowns(entry)
@@ -536,19 +484,7 @@ end
 -- An engine rejection after an earlier module registered removes that class's modules again.
 local function Rollback(keys)
     for _, key in ipairs(keys) do
-        local module = NTA.specs[key]
-        NTA.specs[key] = nil
-        for i = #NTA.specList, 1, -1 do
-            if NTA.specList[i] == module then table.remove(NTA.specList, i) end
-        end
-        if module and NTA.specIDMap[module.specID] == module then NTA.specIDMap[module.specID] = nil end
-        if module then
-            for _, alert in ipairs(module.alerts) do
-                for _, spellID in ipairs(alert.ranks or {}) do
-                    if NTA.trackedSpellIDs[spellID] == alert then NTA.trackedSpellIDs[spellID] = nil end
-                end
-            end
-        end
+        NTA:UnregisterSpec(key)
     end
 end
 
@@ -636,28 +572,22 @@ function Forever.RegisterClass(def)
     return true
 end
 
--- The engine reads the spec through C_SpecializationInfo, which cannot tell a Forever tank
--- from any other build of the class. With the gate open the selected module is activated
--- by its synthetic ID; otherwise the engine's own read finds no module and deactivates.
-local coreActivateCurrentSpec = NTA.ActivateCurrentSpec
-function NTA:ActivateCurrentSpec(...)
+local function ResolveActiveSpec()
     Forever.Route()
     local entry = Forever.selected
     if entry then
         Forever.RefreshRanks(entry)
-        return self:ActivateSpecID(entry.module.specID)
+        return entry.module.specID
     end
-    return coreActivateCurrentSpec(self, ...)
+    return nil
 end
 
-local inUsableReeval = 0
-local coreEvaluateCurrentSpec = NTA.EvaluateCurrentSpec
-function NTA:EvaluateCurrentSpec(reason, context, ...)
+local function OnBeforeEvaluate(reason, context)
     local entry = ActiveEntry()
     if entry then
         if reason == "death" or reason == "opaque-cast" then
             ClearUsableCooldowns(entry)
-        elseif reason == "own-cast" and inUsableReeval == 0 then
+        elseif reason == "own-cast" then
             if type(context) == "number" then
                 for _, alert in ipairs(entry.usableAlerts) do
                     for _, rankID in ipairs(alert.ranks) do
@@ -674,10 +604,15 @@ function NTA:EvaluateCurrentSpec(reason, context, ...)
         end
     end
     evaluating = evaluating + 1
-    local ok, result = pcall(coreEvaluateCurrentSpec, self, reason, context, ...)
-    evaluating = evaluating - 1
-    if not ok then error(result, 0) end
-    return result
+end
+
+local function OnAfterEvaluate()
+    if evaluating > 0 then evaluating = evaluating - 1 end
+end
+
+local function UnsupportedSpecReason()
+    local msg = "Only Feral Combat (Druid), Protection (Paladin), and Protection (Warrior) tank builds are supported."
+    return (type(L) == "table" and L[msg]) or msg
 end
 
 function Forever.OnGateChanged()
@@ -716,20 +651,15 @@ local function UsableChanged()
     return changed
 end
 
--- Re-observes only the alerts whose usable answer changed: the engine scopes an "own-cast"
--- evaluation to the alert tracking that spell. A whole-module pass would re-read every other
--- cooldown inside the GCD, and the engine cannot prove a GCD here (spell 61304 is absent at 70888).
+-- Re-observes only the alerts whose usable answer changed via first-class scoped-spell evaluation.
+-- A whole-module pass would re-read every other cooldown inside the GCD, and the engine cannot
+-- prove a GCD here (spell 61304 is absent at 70888).
 local function ReevaluateUsable(spellIDs)
     if not spellIDs or not ActiveEntry() then return end
-    inUsableReeval = inUsableReeval + 1
-    local ok, err = pcall(function()
-        for _, spellID in ipairs(spellIDs) do
-            Log("usable changed spell=%s", tostring(spellID))
-            NTA:EvaluateCurrentSpec("own-cast", spellID)
-        end
-    end)
-    inUsableReeval = inUsableReeval - 1
-    if not ok then error(err, 0) end
+    for _, spellID in ipairs(spellIDs) do
+        Log("usable changed spell=%s", tostring(spellID))
+        NTA:EvaluateCurrentSpec("scoped-spell", spellID)
+    end
 end
 
 local function FormChanged()
@@ -870,14 +800,15 @@ function Forever.DebugLines()
     return lines
 end
 
-local coreRunDebug = NTA.RunDebug
-function NTA:RunDebug(...)
-    if coreRunDebug then coreRunDebug(self, ...) end
-    local ok, lines = pcall(Forever.DebugLines)
-    if not ok then lines = { "forever debug failed: " .. tostring(lines) } end
-    for _, line in ipairs(lines) do Msg(line) end
-    local logger = Logger()
-    if logger then pcall(logger.Log, logger, "snap", "%s", table.concat(lines, "\n")) end
+if type(NTA.SetFlavorAdapter) == "function" then
+    NTA:SetFlavorAdapter({
+        ResolveActiveSpec = ResolveActiveSpec,
+        OnBeforeEvaluate = OnBeforeEvaluate,
+        OnAfterEvaluate = OnAfterEvaluate,
+        OnExclusiveSuppressed = Forever.MarkExclusiveSuppressed,
+        UnsupportedSpecReason = UnsupportedSpecReason,
+        DebugLines = Forever.DebugLines,
+    })
 end
 
 local diagnostics = rawget(_G, "NemDiagnostics")

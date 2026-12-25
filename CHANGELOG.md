@@ -2,6 +2,18 @@
 
 ---
 
+## v12.1.22 — December 25, 2026
+
+### Core Architecture & Combat Performance
+
+- **Modularized core subsystems and fail-closed client reads.** Extracted centralized fail-closed `ClientRead` helpers and split core tank tracking, options, profiles, and voice subsystems into focused modules.
+- **Cached context suppression and out-of-combat row pre-warming.** Cached suppression context checks and pre-warmed alert HUD rows out of combat to reduce combat-entry frame spikes.
+- **Formal WoW Forever flavor adapter.** Replaced Forever runtime monkey-patches with a clean flavor adapter seam.
+
+### Diagnostics & Suite Parity
+
+- **Upgraded shared `/nemdiag` diagnostics to v4 rev 4.** Synced shared `NemDiagnostics.lua` to v4 rev 4 in lockstep across all five Nem addons.
+
 ## v12.1.21 — December 24, 2026
 
 ### Cooldown Reliability & Combat State Fixes

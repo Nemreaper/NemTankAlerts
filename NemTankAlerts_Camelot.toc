@@ -6,7 +6,7 @@
 ## Category-enUS: Combat
 ## IconTexture: Interface\AddOns\NemTankAlerts\Media\logo
 ## Author: Nemreaper
-## Version: 12.1.21
+## Version: 12.1.22
 ## SavedVariables: NemTankAlertsSV, NemDiagnosticsDB
 ## X-License: MIT
 
@@ -36,7 +36,11 @@ NemDiagnostics.lua
 NemVoiceDurations.lua
 
 # Core Engine & Settings
+ClientRead.lua
+ProfileStore.lua
+VoiceCoordinator.lua
 NemTankAlerts.lua
+OptionsUI.lua
 
 # WoW Forever: tank modules gated on the main talent tree
 Forever\ForeverGate.lua

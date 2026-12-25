@@ -5,6 +5,7 @@ ns.L = L
 
 local active, defaults, registry = {}, {}, {}
 local soundRegistry = {}
+local soundOverrideProviders = {}
 local currentLocale = "enUS"
 
 local displayNames = {
@@ -42,7 +43,20 @@ function L:RegisterSounds(key, t)
     soundRegistry[key] = t
 end
 
+function L:RegisterSoundOverrideProvider(fn)
+    if type(fn) ~= "function" then return false end
+    for i = 1, #soundOverrideProviders do
+        if soundOverrideProviders[i] == fn then return true end
+    end
+    soundOverrideProviders[#soundOverrideProviders + 1] = fn
+    return true
+end
+
 function L:GetSoundOverride(name)
+    for i = #soundOverrideProviders, 1, -1 do
+        local path = soundOverrideProviders[i](self, name, currentLocale)
+        if type(path) == "string" and path ~= "" then return path end
+    end
     local r = soundRegistry[currentLocale]
     return r and r[name] or nil
 end

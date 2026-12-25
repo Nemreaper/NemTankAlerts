@@ -9,6 +9,9 @@ if projectID == nil or projectID ~= camelotID then return end
 local _, ns = ...
 ns = type(ns) == "table" and ns or {}
 
+local CR = ns.ClientRead
+if type(CR) ~= "table" then return end
+
 local Gate = {}
 ns.ForeverGate = Gate
 local addon = rawget(_G, "NemTankAlerts")
@@ -35,41 +38,21 @@ Gate.CLASSES = {
                 tank = { [11670] = true } },
 }
 
-local function IsSecret(value)
-    if type(issecretvalue) ~= "function" then return true end
-    local ok, result = pcall(issecretvalue, value)
-    if not ok then return true end
-    if result == false then return false end
-    return true
-end
+local IsSecret = CR.IsSecret
+local Num = CR.PlainNumber
+local SafeField = CR.SafeField
+local Call = CR.SafeCall
+local Bool = CR.SafeBooleanCall
 
-local function Num(value)
-    if IsSecret(value) or type(value) ~= "number" then return nil end
-    return value
-end
-
--- ok=false means the read itself failed or produced a secret, which is not the same as absent.
 local function RawField(source, key)
-    if IsSecret(source) or type(source) ~= "table" then return false end
-    local ok, value = pcall(function() return source[key] end)
-    if not ok or IsSecret(value) then return false end
+    local value, ok = SafeField(source, key)
+    if not ok then return false end
     return true, value
 end
 
 local function Field(source, key)
-    local ok, value = RawField(source, key)
+    local value, ok = SafeField(source, key)
     if not ok then return nil end
-    return value
-end
-
-local function Call(fn, ...)
-    if type(fn) ~= "function" then return false end
-    return pcall(fn, ...)
-end
-
-local function Bool(fn, ...)
-    local ok, value = Call(fn, ...)
-    if not ok or IsSecret(value) or type(value) ~= "boolean" then return nil end
     return value
 end
 

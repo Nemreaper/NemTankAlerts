@@ -4,8 +4,8 @@
 -- creates the singleton and the rest reuse it, so one window holds the whole
 -- session across all of them. Keep the copies in sync when editing.
 
-local DIAG_VERSION  = 3   -- Version 3 adds source-owned alert snapshot providers
-local DIAG_REVISION = 3   -- Revision 3 normalizes non-string/non-number FormatLog args for Lua 5.1
+local DIAG_VERSION  = 4   -- Version 4 unifies shared diagnostics and upgrades slash handlers by version
+local DIAG_REVISION = 4   -- Revision 4 outranks legacy v4 rev 3 overlays regardless of load order
 
 local existing = _G.NemDiagnostics
 if existing and ((existing.version or 0) > DIAG_VERSION
@@ -822,7 +822,7 @@ end
 -- ============================================================
 -- Slash commands
 -- ============================================================
-if not Diag.slashRegistered then
+if (Diag.slashVersion or 0) < DIAG_VERSION then
     Diag.slashRegistered = true
     Diag.slashVersion = DIAG_VERSION
 
