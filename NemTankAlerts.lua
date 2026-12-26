@@ -13,7 +13,7 @@ _G.NemTankAlerts = NTA
 ns.NTA = NTA
 NTA.UI = UI
 
-local NTA_VERSION = "v12.1.22"
+local NTA_VERSION = "v12.1.23"
 local NTA_MEDIA = "Interface\\AddOns\\NemTankAlerts\\Media\\"
 local NTA_FONTS = "Interface\\AddOns\\NemTankAlerts\\Fonts\\"
 local GCD_SPELL_ID = 61304
@@ -589,6 +589,7 @@ function NTA:RegisterSpec(specKey, module)
     end
 
     module.specKey = specKey
+    module._perfEvalLabel = "evaluate:" .. specKey
     self.specs[specKey] = module
     self.specIDMap[module.specID] = module
     table_insert(self.specList, module)
@@ -2340,7 +2341,7 @@ local function EvaluateCurrentSpec(self, reason, context, useScratch)
     for _, candidate in ipairs(rising) do
         if not single or (winner and candidate.alert.storageID == winner.alert.storageID) then
             local selected = AlertPlaybackSound(candidate.alert, candidate.cfg.soundName, candidate.spellID)
-            local played, deadline = VC.TryPlaySound(selected, candidate.alert.priority, false,
+            local played, deadline, suppressed = VC.TryPlaySound(selected, candidate.alert.priority, false,
                 single and winnerRank or nil, candidate.alert.storageID)
             if played then
                 state.latches[candidate.alert.storageID] = true
@@ -2350,9 +2351,11 @@ local function EvaluateCurrentSpec(self, reason, context, useScratch)
                 if not audioDeadline or deadline < audioDeadline then
                     audioDeadline = deadline
                 end
-            else
+            elseif suppressed then
                 -- Permanently suppressed (voice off, solo-world mute, or "None"):
                 -- commit the latch so unmuting or joining a group mid-combat does not burst.
+                -- An actual PlaySoundFile start failure returns suppressed=nil so the
+                -- current episode stays retryable on the next evaluation without polling.
                 state.latches[candidate.alert.storageID] = true
             end
         end
@@ -2361,7 +2364,7 @@ local function EvaluateCurrentSpec(self, reason, context, useScratch)
     VC.ScheduleAudioWake(audioDeadline)
     -- Presentation/audio deadlines cannot consume gameplay expiry authority.
     if reason == "presentation-expiry" or reason == "audio-deadline" then
-        PerfStop("evaluate:" .. module.specKey, started)
+        if started then PerfStop(module._perfEvalLabel or ("evaluate:" .. module.specKey), started) end
         return
     end
     for id, wakeAt in pairs(state.knownWakes) do
@@ -2372,7 +2375,7 @@ local function EvaluateCurrentSpec(self, reason, context, useScratch)
         end
     end
     if earliestWake then ScheduleWakeAt(earliestWake) else CancelWake() end
-    PerfStop("evaluate:" .. module.specKey, started)
+    if started then PerfStop(module._perfEvalLabel or ("evaluate:" .. module.specKey), started) end
     if tracing and diag and type(diag.Debug) == "function" then
         pcall(diag.Debug, diag, "eval", "%s reason=%s wake=%s", module.specKey, tostring(reason), tostring(earliestWake))
     end
@@ -2471,8 +2474,17 @@ local function RecordOwnCast(spellID)
     end
     local now = SafeNow()
     if not now then return false end
-    state.ledger[spellID] = { castAt = now, predictedEnd = now + alert.predictionDuration }
-    DiagLog("ledger", "cast spell=%d predicted=%.2f", spellID, now + alert.predictionDuration)
+    local predictedEnd = now + alert.predictionDuration
+    local entry = state.ledger[spellID]
+    if entry then
+        entry.castAt = now
+        entry.predictedEnd = predictedEnd
+    else
+        state.ledger[spellID] = { castAt = now, predictedEnd = predictedEnd }
+    end
+    if DiagnosticsTraceActive() then
+        DiagLog("ledger", "cast spell=%d predicted=%.2f", spellID, predictedEnd)
+    end
     return true
 end
 
@@ -3002,7 +3014,7 @@ local function HandleEvent(event, ...)
         local unit, _, spellID = ...
         unit = PlainString(unit)
         spellID = PlainNumber(spellID)
-        if unit == "player" and state.activeModule then
+        if unit == "player" and state.activeModule and DiagnosticsTraceActive() then
             DiagLog("cast", "spell=%s tracked=%s", tostring(spellID or "UNKNOWN"),
                 tostring(spellID ~= nil and NTA.trackedSpellIDs[spellID] ~= nil))
         end

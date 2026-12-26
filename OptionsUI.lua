@@ -237,6 +237,14 @@ function NTA:BuildOptionsPanel()
         local fontSizeVal = math_floor(Clamp(db.fontSize, 1, 100, 25) + 0.5)
         local yVal = PlainNumber(db.y) or CORE_DEFAULTS.y
         local xVal = PlainNumber(db.x) or CORE_DEFAULTS.x
+        local hasFocus = type(focusedLabel) == "string" and focusedLabel ~= ""
+        local summaryText = hasFocus
+            and string_format("%s · %dpx · %s · %s",
+                db.fontName or DEFAULT_FONT_NAME,
+                fontSizeVal, OutlineText(), FlashText())
+            or string_format("%s · %s · %dpx · %s · %s",
+                L["Live HUD"], db.fontName or DEFAULT_FONT_NAME,
+                fontSizeVal, OutlineText(), FlashText())
         preview:Update({
             fontPath   = ResolveFontPath(db.fontName),
             fontSize   = fontSizeVal,
@@ -244,9 +252,7 @@ function NTA:BuildOptionsPanel()
             flash      = db.flash ~= false,
             flashStyle = db.flashStyle or "pulse",
             unlocked   = NTA.frameUnlocked == true,
-            summary    = string_format("%s · %s · %dpx · %s · %s",
-                L["Live HUD"], db.fontName or DEFAULT_FONT_NAME,
-                fontSizeVal, OutlineText(), FlashText()),
+            summary    = summaryText,
             anchorText = string_format("%s (%d, %s%d)",
                 db.point or "CENTER", xVal, yVal >= 0 and "+" or "", yVal),
             lines      = previewLines,

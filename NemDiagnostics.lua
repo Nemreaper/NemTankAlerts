@@ -80,6 +80,9 @@ local function PlainNumber(value)
     return plain
 end
 
+local formatArgs      = {}
+local formatArgsInUse = false
+
 local function FormatLog(fmt, ...)
     if IsSecret(fmt) then return "<restricted format>" end
     local canAccess = _G.canaccessvalue
@@ -94,7 +97,14 @@ local function FormatLog(fmt, ...)
     if n == 0 then
         return SafeText(fmt, "<restricted format>")
     end
-    local args = {}
+    local useScratch = not formatArgsInUse and n <= 64
+    local args
+    if useScratch then
+        formatArgsInUse = true
+        args = formatArgs
+    else
+        args = {}
+    end
     for i = 1, n do
         local v = select(i, ...)
         local restricted = IsSecret(v)
@@ -120,6 +130,12 @@ local function FormatLog(fmt, ...)
         end
     end
     local ok, msg = pcall(string_format, fmt, table_unpack(args, 1, n))
+    if useScratch then
+        for i = 1, n do
+            args[i] = nil
+        end
+        formatArgsInUse = false
+    end
     if ok then
         local text = SafeText(msg, nil)
         if text ~= nil then return text end
@@ -152,12 +168,15 @@ local function Push(cat, msg, src)
     else
         Diag.dropped = Diag.dropped + 1
     end
-    Diag.buf[Diag.head] = {
-        t = GetTime() - Diag.t0,
-        cat = SafeText(cat, "log"),
-        msg = SafeText(msg, "<restricted>"),
-        src = SafeText(src, "core"),
-    }
+    local slot = Diag.buf[Diag.head]
+    if type(slot) ~= "table" then
+        slot = {}
+        Diag.buf[Diag.head] = slot
+    end
+    slot.t   = GetTime() - Diag.t0
+    slot.cat = SafeText(cat, "log")
+    slot.msg = SafeText(msg, "<restricted>")
+    slot.src = SafeText(src, "core")
 end
 
 -- Oldest entry first, so iteration order matches reading order.

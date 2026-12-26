@@ -2843,8 +2843,34 @@ function PanelMixin:CreateHudPreview(opts)
     self:TrackColor(PaintDot)
     PaintDot(self.theme())
 
+    -- O1: Optional focus pill in the 28px header strip (keeps 62px calibration stage unobstructed)
+    local focusPill = CreateFrame("Frame", nil, bar,
+        BackdropTemplateMixin and "BackdropTemplate" or nil)
+    focusPill:SetHeight(19)
+    focusPill:SetWidth(80)
+    focusPill:SetPoint("LEFT", bar, "LEFT", 10, 0)
+    focusPill:SetFrameLevel((bar:GetFrameLevel() or 0) + 2)
+    ApplyFlatBackdrop(focusPill, { 0, 0, 0, 0 }, 1, 1, 1, 0.14)
+    UI.ApplyMachinedPlate(focusPill, PALETTE.BG_RAISED)
+    local focusDot = focusPill:CreateTexture(nil, "ARTWORK")
+    focusDot:SetSize(6, 6)
+    focusDot:SetPoint("LEFT", focusPill, "LEFT", 6, 0)
+    if focusDot.SetTexture then focusDot:SetTexture(HEX_DOT_TEXTURE) end
+    DisablePixelSnap(focusDot)
+    local focusFS = focusPill:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    focusFS:SetPoint("LEFT", focusDot, "RIGHT", 5, 0)
+    focusFS:SetPoint("RIGHT", focusPill, "RIGHT", -8, 0)
+    if focusFS.SetJustifyH then focusFS:SetJustifyH("LEFT") end
+    if focusFS.SetWordWrap then focusFS:SetWordWrap(false) end
+    self:Reface(focusFS, 10, "")
+    focusFS:SetTextColor(1, 1, 1, 1)
+    focusPill.dot = focusDot
+    focusPill.label = focusFS
+    focusPill:Hide()
+
     local summaryFS = bar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    summaryFS:SetPoint("LEFT", dot, "RIGHT", 7, 0)
+    if summaryFS.SetJustifyH then summaryFS:SetJustifyH("LEFT") end
+    if summaryFS.SetWordWrap then summaryFS:SetWordWrap(false) end
     self:Reface(summaryFS, 11, "")
     summaryFS:SetTextColor(PALETTE.TEXT_SECONDARY[1], PALETTE.TEXT_SECONDARY[2], PALETTE.TEXT_SECONDARY[3], 1)
 
@@ -2925,28 +2951,6 @@ function PanelMixin:CreateHudPreview(opts)
     AddBracket("BOTTOMLEFT", 6, 6)
     AddBracket("BOTTOMRIGHT", -6, 6)
 
-    -- SW3: Optional focus pill tucked inside the top-left viewfinder corner
-    local focusPill = CreateFrame("Frame", nil, stage,
-        BackdropTemplateMixin and "BackdropTemplate" or nil)
-    focusPill:SetHeight(18)
-    focusPill:SetWidth(80)
-    focusPill:SetPoint("TOPLEFT", stage, "TOPLEFT", 14, -7)
-    focusPill:SetFrameLevel((stage:GetFrameLevel() or 0) + 4)
-    ApplyFlatBackdrop(focusPill, { 0, 0, 0, 0 }, 1, 1, 1, 0.14)
-    UI.ApplyMachinedPlate(focusPill, PALETTE.BG_RAISED)
-    local focusDot = focusPill:CreateTexture(nil, "ARTWORK")
-    focusDot:SetSize(6, 6)
-    focusDot:SetPoint("LEFT", focusPill, "LEFT", 6, 0)
-    if focusDot.SetTexture then focusDot:SetTexture(HEX_DOT_TEXTURE) end
-    DisablePixelSnap(focusDot)
-    local focusFS = focusPill:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    focusFS:SetPoint("LEFT", focusDot, "RIGHT", 5, 0)
-    self:Reface(focusFS, 10, "")
-    focusFS:SetTextColor(1, 1, 1, 1)
-    focusPill.dot = focusDot
-    focusPill.label = focusFS
-    focusPill:Hide()
-
     local hudBox = CreateFrame("Frame", nil, stage,
         BackdropTemplateMixin and "BackdropTemplate" or nil)
     hudBox:SetSize(560, math_max(44, EXPANDED_H - BAR_H - 10))
@@ -3011,8 +3015,11 @@ function PanelMixin:CreateHudPreview(opts)
 
     local preview = {
         frame        = shell,
+        bar          = bar,
         stage        = stage,
         statusDot    = dot,
+        summaryFS    = summaryFS,
+        anchorFS     = anchorFS,
         brackets     = bracketTexes,
         crossVTop    = crossVTop,
         crossVBottom = crossVBottom,
@@ -3055,6 +3062,16 @@ function PanelMixin:CreateHudPreview(opts)
         end
     end
 
+    local function SyncSummaryPos()
+        summaryFS:ClearAllPoints()
+        if focusLabelText ~= nil then
+            summaryFS:SetPoint("LEFT", focusPill, "RIGHT", 8, 0)
+        else
+            summaryFS:SetPoint("LEFT", dot, "RIGHT", 7, 0)
+        end
+        summaryFS:SetPoint("RIGHT", anchorFS, "LEFT", -10, 0)
+    end
+
     local function SyncAnchorPos()
         anchorFS:ClearAllPoints()
         if collapsed then
@@ -3064,7 +3081,10 @@ function PanelMixin:CreateHudPreview(opts)
         else
             anchorFS:SetPoint("RIGHT", steadyBtn, "LEFT", -10, 0)
         end
+        SyncSummaryPos()
     end
+
+    SyncAnchorPos()
 
     local function ApplyCollapse()
         stage:SetShown(not collapsed)
@@ -3104,16 +3124,20 @@ function PanelMixin:CreateHudPreview(opts)
         if type(txt) ~= "string" or txt == "" then
             focusLabelText = nil
             focusPill:Hide()
+            dot:Show()
+            SyncSummaryPos()
             return
         end
         focusLabelText = txt
+        dot:Hide()
         focusPill:Show()
         focusFS:SetText(txt)
         local uw = focusFS.GetUnboundedStringWidth and focusFS:GetUnboundedStringWidth() or 0
         local sw = focusFS.GetStringWidth and focusFS:GetStringWidth() or 0
         local textW = math_max(uw, sw)
         if textW <= 0 then textW = #txt * 6 end
-        focusPill:SetWidth(math_max(56, math_ceil(textW + 24)))
+        focusPill:SetWidth(math_max(56, math_min(240, math_ceil(textW + 24))))
+        SyncSummaryPos()
     end
     function preview:GetFocusLabel() return focusLabelText end
     function preview:SetFocusedRow(key, label)

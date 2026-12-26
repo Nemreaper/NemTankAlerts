@@ -2,6 +2,14 @@
 
 ---
 
+## v12.1.23 — December 25, 2026
+
+### Audio, UI & Combat Performance
+
+- **Retryable failed audio starts.** Fixed failed `PlaySoundFile` starts so they remain retryable while preserving intentional suppression latching.
+- **Live HUD Preview header strip polish.** Moved the `NemFramework` Live HUD Preview alert-name pill into the top header strip and trimmed the redundant `Live HUD · ` prefix from the preview summary when focused.
+- **Zero-churn combat hot-path GC.** Eliminated combat hot-path GC allocations in `PerfStop`, cast `DiagLog`, ledger entries, and pooled `NemDiagnostics` ring-buffer slots.
+
 ## v12.1.22 — December 25, 2026
 
 ### Core Architecture & Combat Performance

@@ -4,7 +4,7 @@
 ## Category-enUS: Combat
 ## IconTexture: Interface\AddOns\NemTankAlerts\Media\logo
 ## Author: Nemreaper
-## Version: 12.1.22
+## Version: 12.1.23
 ## SavedVariables: NemTankAlertsSV, NemDiagnosticsDB
 ## X-License: MIT
 

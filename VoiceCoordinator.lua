@@ -364,11 +364,11 @@ function VC.IsPullMuteExempt(alert)
 end
 
 function VC.TryPlaySound(name, priority, force, rank, semanticKey)
-    if not name or name == "" or name == "None" or name == "Mute" then return false end
+    if not name or name == "" or name == "None" or name == "Mute" then return false, nil, true end
     local db = type(hooks.getDB) == "function" and hooks.getDB() or nil
-    if not db then return false end
+    if not db then return false, nil, true end
     local path = type(hooks.getSoundPath) == "function" and hooks.getSoundPath(name) or nil
-    if not path or type(PlaySoundFile) ~= "function" then return false end
+    if not path or type(PlaySoundFile) ~= "function" then return false, nil, true end
 
     local now = SafeNow()
     if not now then return false end
@@ -378,8 +378,8 @@ function VC.TryPlaySound(name, priority, force, rank, semanticKey)
     if not rank and now - activationTime < 1.5 then return false, activationTime + 1.5 end
     local isTTS = type(hooks.isTTSSound) == "function" and hooks.isTTSSound(name) or false
     if isTTS then
-        if db.voiceEnabled == false then return false end
-        if IsSoloWorldMuted() then return false end
+        if db.voiceEnabled == false then return false, nil, true end
+        if IsSoloWorldMuted() then return false, nil, true end
     end
     return VoiceTryPlay(path, semanticKey or name, priority, rank, force, now)
 end
