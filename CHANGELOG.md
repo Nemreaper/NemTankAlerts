@@ -2,6 +2,14 @@
 
 ---
 
+## v12.1.24 — December 26, 2026
+
+### Bug Fixes & Icon Polish
+
+- **New miniature hex-only AddOn List icon.** Added `Media/addon-icon.tga` and wired both Retail and WoW Forever TOC `## IconTexture` entries to it while keeping existing logo assets intact.
+- **Guarded missing alert color fallbacks.** Added a `hot.defaultColor` fallback in `RenderResults` and repaired non-table `cfg.color` values in `ProfileStore` so missing or malformed alert color entries do not trigger Lua errors.
+- **Fixed `SPELL_DATA_LOAD_RESULT` options panel refresh.** Updated the panel visibility guard to check `panel.root:IsShown()` instead of the nonexistent `panel:IsShown()`, with regression unit tests.
+
 ## v12.1.23 — December 25, 2026
 
 ### Audio, UI & Combat Performance

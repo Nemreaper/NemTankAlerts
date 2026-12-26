@@ -13,7 +13,7 @@ _G.NemTankAlerts = NTA
 ns.NTA = NTA
 NTA.UI = UI
 
-local NTA_VERSION = "v12.1.23"
+local NTA_VERSION = "v12.1.24"
 local NTA_MEDIA = "Interface\\AddOns\\NemTankAlerts\\Media\\"
 local NTA_FONTS = "Interface\\AddOns\\NemTankAlerts\\Fonts\\"
 local GCD_SPELL_ID = 61304
@@ -50,6 +50,7 @@ local voice = VC.state
 local hot = {
     emptyOpts = {},
     immediateOpts = { immediate = true },
+    defaultColor = { r = 1, g = 1, b = 1 },
     rawCooldown = {},
     gcdCooldown = {},
     defaultTextCache = {},
@@ -3068,7 +3069,8 @@ local function HandleEvent(event, ...)
                         end
                     end
                 end
-                if NTA.panel and NTA.panel.onShow and NTA.panel.IsShown and NTA.panel:IsShown() and not state.inCombat then
+                if NTA.panel and NTA.panel.onShow and NTA.panel.root and NTA.panel.root.IsShown
+                    and NTA.panel.root:IsShown() and not state.inCombat then
                     SafeCall("options:spell-load", NTA.panel.onShow)
                 end
             end

@@ -4,9 +4,9 @@
 ## Title: Nem: Tank Alerts
 ## Notes: Active mitigation, charge caps, safe resource caps, and short rotational cooldown alerts with voice cues for all 6 tank specializations. Type /nta to open options.
 ## Category-enUS: Combat
-## IconTexture: Interface\AddOns\NemTankAlerts\Media\logo
+## IconTexture: Interface\AddOns\NemTankAlerts\Media\addon-icon
 ## Author: Nemreaper
-## Version: 12.1.23
+## Version: 12.1.24
 ## SavedVariables: NemTankAlertsSV, NemDiagnosticsDB
 ## X-License: MIT
 

@@ -153,9 +153,9 @@ local function EnsureAlertConfigDefaults(cfg, alert)
     if cfg.soundName == nil then cfg.soundName = alert.sound end
     local defaultColor = alert.defaultColor or DEFAULT_COLOR
     local color = cfg.color
-    if color == nil then
+    if type(color) ~= "table" then
         cfg.color = { r = defaultColor.r, g = defaultColor.g, b = defaultColor.b }
-    elseif type(color) == "table" then
+    else
         if color.r == nil then color.r = defaultColor.r end
         if color.g == nil then color.g = defaultColor.g end
         if color.b == nil then color.b = defaultColor.b end
